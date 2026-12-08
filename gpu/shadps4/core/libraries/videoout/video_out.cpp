@@ -363,10 +363,12 @@ s32 sceVideoOutSubmitEopFlip(s32 handle, u32 buf_id, u32 mode, s64 flip_arg, voi
         return ORBIS_VIDEO_OUT_ERROR_INVALID_HANDLE;
     }
 
-    // bbport: count the flip as in flight before the GPU can write the buffer label.
-    if (buf_id < MaxDisplayBuffers) {
-        port->flips_in_flight[buf_id].fetch_add(1);
-    }
+    // bbport: do NOT increment flips_in_flight here before the GPU executes the DCB's
+    // WaitRegMem(buffer_labels[buf_id] == 0). Double-buffered titles (Project DIVA FT) submit
+    // buf_id before PresentThread finishes flipping the other buffer; incrementing early made
+    // Flip() skip clearing buffer_labels[prev_index] = 0 and deadlocked WaitVoLabel forever.
+    // Instead, flips_in_flight is incremented in VideoOutDriver::SubmitFlip when the GfxFlip
+    // IRQ actually fires (after WaitRegMem has passed and buffer_labels[buf_id] == 1).
 
     Platform::IrqC::Instance()->RegisterOnce(
         Platform::InterruptId::GfxFlip, [=](Platform::InterruptId irq) {

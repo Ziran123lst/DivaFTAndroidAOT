@@ -12,6 +12,7 @@
 #include "video_core/host_shaders/depth_stencil_bits_frag.h"
 #include "video_core/host_shaders/fs_tri_vert.h"
 #include "bbport_toggles.h"
+#include "game_profile.h"
 #include <cstdio>
 #include <cstdlib>
 
@@ -69,15 +70,25 @@ bool SceneTargets::ShaderResampled(const VideoCore::Image& image) const {
            (!(image.aspect_mask & vk::ImageAspectFlagBits::eStencil) ||
             instance.IsShaderStencilExportSupported() || force_stencil_bits);
 }
+static bool IsDivaShadowTarget(const VideoCore::ImageInfo& i, SceneResolution::Size scene) {
+    static const bool scale_shadows = [] {
+        const char* env = std::getenv("BB_SCALE_SHADOWS");
+        return !(env && env[0] == '0');
+    }();
+    return scale_shadows && !Game::Active() && scene.width < 1920 &&
+           i.size.width == 2048 && i.size.height == 2048;
+}
 // 1 for the scene size, 2 for half resolution (the game's post-processing chain), else 0.
 // Half resolution needs a scene size that halves exactly: the proxy keeps the scene's factor,
 // so the shaders' FragCoord conversion (1920 / scene width) stays correct for it.
 static u32 SizeDivisor(const VideoCore::ImageInfo& i, SceneResolution::Size scene) {
-    if (i.size.width == 1920 && i.size.height == 1080) return 1;
-    if (i.size.width == 960 && i.size.height == 540 && scene.width % 2 == 0 &&
-        scene.height % 2 == 0 && !BbToggle::Disabled(BbToggle::SceneHalfRes)) {
+    if (i.size.width == 1920 && (i.size.height == 1080 || i.size.height == 1088)) return 1;
+    if (i.size.width == 960 && (i.size.height == 540 || i.size.height == 544) &&
+        scene.width % 2 == 0 && scene.height % 2 == 0 &&
+        !BbToggle::Disabled(BbToggle::SceneHalfRes)) {
         return 2;
     }
+    if (IsDivaShadowTarget(i, scene)) return 1;
     return 0;
 }
 bool SceneTargets::Eligible(const VideoCore::Image& image) const {
@@ -95,11 +106,19 @@ bool SceneTargets::Eligible(const VideoCore::Image& image) const {
     return Blittable(image.backing->image.image_ci.format) || ShaderResampled(image);
 }
 bool SceneTargets::EligibleScene(const VideoCore::Image& image) const {
-    return image.info.size.width == 1920 && image.info.size.height == 1080 && Eligible(image);
+    return image.info.size.width == 1920 &&
+           (image.info.size.height == 1080 || image.info.size.height == 1088) &&
+           Eligible(image);
 }
 SceneResolution::Size SceneTargets::ProxySize(const VideoCore::Image& image, u32 level) const {
+    if (IsDivaShadowTarget(image.info, size)) {
+        const u32 shadow_dim = size.width <= 640 ? 512u : 1024u;
+        return {std::max(1u, shadow_dim >> level), std::max(1u, shadow_dim >> level)};
+    }
     const u32 div = std::max(1u, SizeDivisor(image.info, size));
-    return {std::max(1u, size.width / div >> level), std::max(1u, size.height / div >> level)};
+    const bool aligned1088 = (image.info.size.height == 1088 || image.info.size.height == 544);
+    const u32 base_h = aligned1088 ? ((size.height * 1088u + 540u) / 1080u) : size.height;
+    return {std::max(1u, size.width / div >> level), std::max(1u, base_h / div >> level)};
 }
 bool SceneTargets::SetSize(SceneResolution::Size next) {
     if (next == size) return false;
@@ -163,6 +182,23 @@ void SceneTargets::NativeAccess(VideoCore::Image& image, vk::AccessFlags2 access
         auto& entry = *it->second;
         if (entry.state.dirty) Copy(entry, image, true);
         if (access & writes) entry.state.NativeWrite();
+    }
+}
+void SceneTargets::OnNativeColorClear(VideoCore::Image& image, const vk::ClearColorValue& clear) {
+    if (copying || !image.scene_proxy) return;
+    const u32 levels = std::min(16u, image.info.resources.levels);
+    for (u32 level = 0; level < levels; ++level) {
+        const auto it = entries.find(Key(image.image_uid, level));
+        if (it == entries.end()) continue;
+        auto& entry = *it->second;
+        Transition(entry, vk::ImageAspectFlagBits::eColor, vk::ImageLayout::eTransferDstOptimal,
+                   vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferWrite);
+        const vk::Image dst = entry.image;
+        const vk::ImageSubresourceRange range{vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
+        scheduler.Record([dst, clear, range](vk::CommandBuffer cmd) {
+            cmd.clearColorImage(dst, vk::ImageLayout::eTransferDstOptimal, clear, range);
+        });
+        entry.state.CopiedToProxy();
     }
 }
 void SceneTargets::Transition(Entry& e, vk::ImageAspectFlags aspect, vk::ImageLayout layout,
@@ -240,11 +276,15 @@ void SceneTargets::Copy(Entry& e, VideoCore::Image& original, bool to_native) {
             .dstSubresource = {aspect, to_native ? e.level : 0u, 0, 1},
             .dstOffsets = std::array{vk::Offset3D{}, to_native ? native : reduced},
         };
-        // Nearest preserves depth/stencil and avoids assuming linear blit support for
-        // integer G-buffer formats. FSR reconstructs color at the HDR scene boundary.
-        scheduler.Record([src,dst,region](vk::CommandBuffer cmd) {
+        const bool linear_color =
+            aspect == vk::ImageAspectFlagBits::eColor &&
+            (Features(original.backing->image.image_ci.format) &
+             vk::FormatFeatureFlagBits::eSampledImageFilterLinear) ==
+                vk::FormatFeatureFlagBits::eSampledImageFilterLinear;
+        const vk::Filter filter = linear_color ? vk::Filter::eLinear : vk::Filter::eNearest;
+        scheduler.Record([src, dst, region, filter](vk::CommandBuffer cmd) {
             cmd.blitImage(src, vk::ImageLayout::eTransferSrcOptimal, dst,
-                          vk::ImageLayout::eTransferDstOptimal, region, vk::Filter::eNearest);
+                          vk::ImageLayout::eTransferDstOptimal, region, filter);
         });
     }
     if (to_native) e.state.Resolved(); else e.state.CopiedToProxy();

@@ -100,18 +100,30 @@ static int sink_queued(Port *p) { return SDL_GetAudioStreamQueued(p->stream); }
 static void sink_put(Port *p, const void *data, int bytes) { SDL_PutAudioStreamData(p->stream,data,bytes); }
 #else
 #define MIX_FRAMES 512
+#define FIFO_TARGET_BYTES 4096
 static int fifo_fd=-1;
+static pthread_mutex_t fifo_write_lock=PTHREAD_MUTEX_INITIALIZER;
 static int audio_backend(void) {
     if (sdl_ready<0) {
         const char *mode=getenv("BB_AUDIO"), *path=getenv("BB_AUDIO_FIFO");
         sdl_ready=0;
         if ((!mode || strcmp(mode,"none")) && path && *path) {
-            /* Read-write like the app's own open: never blocks, whoever came first. */
-            fifo_fd=open(path,O_RDWR|O_CLOEXEC);
+            /* Non-blocking O_RDWR: never blocks if reader pauses, and lets us cap pipe backlog. */
+            fifo_fd=open(path,O_RDWR|O_CLOEXEC|O_NONBLOCK);
             if (fifo_fd<0) fprintf(stderr,"Runtime: audio FIFO %s failed (%s)\n",path,strerror(errno));
-            else sdl_ready=1;
+            else {
+#ifdef F_SETPIPE_SZ
+                (void)fcntl(fifo_fd,F_SETPIPE_SZ,FIFO_TARGET_BYTES);
+#endif
+                sdl_ready=1;
+            }
         }
-        printf("Runtime: audio backend %s\n",sdl_ready ? "fifo (s16 stereo 48 kHz)" : "timer (silent)");
+#ifdef F_GETPIPE_SZ
+        int psz = (sdl_ready && fifo_fd>=0) ? fcntl(fifo_fd,F_GETPIPE_SZ) : 0;
+#else
+        int psz = 0;
+#endif
+        printf("Runtime: audio backend %s (pipe_sz=%d)\n",sdl_ready ? "fifo (s16 stereo 48 kHz, low-latency)" : "timer (silent)", psz);
     }
     return sdl_ready;
 }
@@ -132,20 +144,64 @@ static void frame_to_stereo(const Port *p, const unsigned char *in, int *l, int 
     }
     *l=(int)fl; *r=(int)fr;
 }
-static void *mixer_thread(void *arg) {
-    (void)arg;
+static void fifo_write_bounded(const int16_t *samples, size_t byte_len) {
+    if (fifo_fd<0 || !byte_len) return;
+    pthread_mutex_lock(&fifo_write_lock);
+    const unsigned char *at=(const unsigned char *)samples;
+    size_t left=byte_len;
+    int retries=0;
+    while (left>0) {
+        ssize_t n=write(fifo_fd,at,left);
+        if (n>0) { at+=n; left-=(size_t)n; continue; }
+        if (n<0 && errno==EINTR) continue;
+        if (n<0 && (errno==EAGAIN || errno==EWOULDBLOCK) && retries<2) {
+            /* Pipe reached its 4 KiB (~21 ms) cap because the reader fell behind: evict stale bytes
+             * so audio stays locked to real time and latency can never accumulate. */
+            unsigned char discard[FIFO_TARGET_BYTES];
+            ssize_t d=read(fifo_fd,discard,left<sizeof(discard) ? left : sizeof(discard));
+            (void)d;
+            ++retries;
+            continue;
+        }
+        break;
+    }
+    pthread_mutex_unlock(&fifo_write_lock);
+}
+/* Event-driven mix pump: mixes only when the primary active port actually submits audio frames,
+ * eliminating the 64 KiB (~341 ms) boot zero-stuffing backlog. */
+static void fifo_mix_pump(int32_t trigger_handle) {
+    if (fifo_fd<0) return;
     int16_t out[MIX_FRAMES*2];
-    static int32_t acc[MIX_FRAMES*2];
+    int32_t acc[MIX_FRAMES*2];
     unsigned char frame[8*4];
     for (;;) {
-        memset(acc,0,sizeof acc);
+        int chunk=0;
         pthread_mutex_lock(&table_lock);
+        int master_id=-1;
+        for (int id=0;id<PORTS;++id) {
+            if (ports[id].used && ports[id].sink) { master_id=id; break; }
+        }
+        if (master_id<0 || (trigger_handle>=0 && (trigger_handle & 0xff)!=master_id)) {
+            pthread_mutex_unlock(&table_lock);
+            return;
+        }
+        Port *mp=&ports[master_id];
+        const size_t mfb=(size_t)mp->channels*(size_t)mp->sample_bytes;
+        pthread_mutex_lock(&mp->ring_lock);
+        size_t avail_frames=mfb ? (mp->ring_len/mfb) : 0;
+        pthread_mutex_unlock(&mp->ring_lock);
+        if (avail_frames==0) {
+            pthread_mutex_unlock(&table_lock);
+            return;
+        }
+        chunk=avail_frames>MIX_FRAMES ? MIX_FRAMES : (int)avail_frames;
+        memset(acc,0,sizeof(int32_t)*(size_t)chunk*2);
         for (int id=0;id<PORTS;++id) {
             Port *p=&ports[id];
             if (!p->used || !p->sink) continue;
             const size_t fb=(size_t)p->channels*(size_t)p->sample_bytes;
             pthread_mutex_lock(&p->ring_lock);
-            for (int f=0;f<MIX_FRAMES && p->ring_len>=fb;++f) {
+            for (int f=0;f<chunk && p->ring_len>=fb;++f) {
                 for (size_t i=0;i<fb;++i) frame[i]=p->ring[(p->ring_head+i)%p->ring_cap];
                 p->ring_head=(p->ring_head+fb)%p->ring_cap; p->ring_len-=fb;
                 int l, r; frame_to_stereo(p,frame,&l,&r);
@@ -154,39 +210,34 @@ static void *mixer_thread(void *arg) {
             pthread_mutex_unlock(&p->ring_lock);
         }
         pthread_mutex_unlock(&table_lock);
-        for (int i=0;i<MIX_FRAMES*2;++i) out[i]=(int16_t)(acc[i]>32767 ? 32767 : acc[i]<-32768 ? -32768 : acc[i]);
-        const unsigned char *at=(const unsigned char *)out; size_t left=sizeof out;
-        while (left) {
-            ssize_t n=write(fifo_fd,at,left);
-            if (n<0 && errno==EINTR) continue;
-            if (n<0) { usleep(5000); continue; }
-            at+=n; left-=(size_t)n;
-        }
+        for (int i=0;i<chunk*2;++i) out[i]=(int16_t)(acc[i]>32767 ? 32767 : acc[i]<-32768 ? -32768 : acc[i]);
+        fifo_write_bounded(out,(size_t)chunk*4);
     }
-    return NULL;
 }
 static int sink_open(Port *p) {
-    p->ring_cap=(size_t)p->frames*(size_t)p->channels*(size_t)p->sample_bytes*16;
+    p->ring_cap=(size_t)p->frames*(size_t)p->channels*(size_t)p->sample_bytes*4;
     p->ring=malloc(p->ring_cap); p->ring_head=p->ring_len=0;
     if (!p->ring) return 0;
     pthread_mutex_init(&p->ring_lock,NULL);
-    static int started;
-    if (!started) {
-        pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a,PTHREAD_CREATE_DETACHED);
-        started=pthread_create(&t,&a,mixer_thread,NULL)==0;
-        pthread_attr_destroy(&a);
-        if (!started) { free(p->ring); p->ring=NULL; return 0; }
-    }
     return 1;
 }
 static void sink_close(Port *p) {
-    /* Under table_lock (audio_close), like the mixer's walk: it never touches the ring after this. */
+    /* Under table_lock (audio_close), like fifo_mix_pump's walk: never touched after this. */
     p->sink=0; free(p->ring); p->ring=NULL;
 }
 static int sink_queued(Port *p) { pthread_mutex_lock(&p->ring_lock); int n=(int)p->ring_len; pthread_mutex_unlock(&p->ring_lock); return n; }
 static void sink_put(Port *p, const void *data, int bytes) {
+    if (bytes<=0) return;
     pthread_mutex_lock(&p->ring_lock);
-    if (p->ring_len+(size_t)bytes<=p->ring_cap) { /* overflow (the app is not reading): drop */
+    const size_t period_bytes=(size_t)p->frames*(size_t)p->channels*(size_t)p->sample_bytes;
+    const size_t max_keep=period_bytes*2;
+    if ((size_t)bytes<=p->ring_cap) {
+        if (p->ring_len+(size_t)bytes>max_keep) {
+            size_t drop=(p->ring_len+(size_t)bytes)-max_keep;
+            if (drop>p->ring_len) drop=p->ring_len;
+            p->ring_head=(p->ring_head+drop)%p->ring_cap;
+            p->ring_len-=drop;
+        }
         size_t tail=(p->ring_head+p->ring_len)%p->ring_cap;
         for (int i=0;i<bytes;++i) p->ring[(tail+(size_t)i)%p->ring_cap]=((const unsigned char *)data)[i];
         p->ring_len+=(size_t)bytes;
@@ -314,6 +365,7 @@ static int32_t output_port(int32_t handle, const void *data, int pace) {
             p->next_deadline_ns+=period;
         }
         if (p->sink) {
+#ifndef BB_NO_SDL
             /* The device drains the queue in quanta (21 ms on PipeWire), so the level
                is a sawtooth: its minimum over ~32 buffers is what gets controlled. */
             int low=2*(int)bytes, queued=sink_queued(p);
@@ -328,6 +380,7 @@ static int32_t output_port(int32_t handle, const void *data, int pace) {
                 p->window_count=0;
             }
             p->next_deadline_ns+=(uint64_t)p->adjust_ns;
+#endif
             sink_put(p,converted,(int)bytes);
         }
         ++buffers_out;
@@ -336,7 +389,13 @@ static int32_t output_port(int32_t handle, const void *data, int pace) {
     pthread_mutex_unlock(&p->lock);
     return data ? (int32_t)samples : 0;
 }
-static ABI int32_t audio_output(int32_t handle, const void *data) { return output_port(handle,data,1); }
+static ABI int32_t audio_output(int32_t handle, const void *data) {
+    int32_t r=output_port(handle,data,1);
+#ifdef BB_NO_SDL
+    if (r>0) fifo_mix_pump(handle);
+#endif
+    return r;
+}
 typedef struct { int32_t handle; const void *data; } OutputParam;
 static ABI int32_t audio_outputs(const OutputParam *params, uint32_t count) {
     if (!params) return ERR_INVALID_POINTER;
@@ -345,6 +404,9 @@ static ABI int32_t audio_outputs(const OutputParam *params, uint32_t count) {
     /* One period per call for all ports (FMOD feeds main and BGM together): pacing every
        port would halve the rate and starve both. */
     for (uint32_t i=0;i<count;++i) { int32_t r=output_port(params[i].handle,params[i].data,i==0); if (r<0) return r; result=r; }
+#ifdef BB_NO_SDL
+    if (result>0) fifo_mix_pump(-1);
+#endif
     return result;
 }
 static ABI int32_t audio_volume(int32_t handle, int32_t flags, const int32_t *volume) {

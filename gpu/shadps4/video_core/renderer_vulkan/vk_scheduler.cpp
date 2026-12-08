@@ -27,6 +27,7 @@
 #include "imgui/renderer/texture_manager.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
+#include "game_profile.h"
 #include "bbport_threads.h"
 
 namespace Vulkan {
@@ -120,9 +121,15 @@ Scheduler::Scheduler(const Instance& instance, bool threaded_recording)
     : instance{instance}, work_semaphore{instance}, command_pool{instance, &work_semaphore} {
     crumb_stream = Breadcrumbs::NewStream(
         instance, threaded_recording ? "draws: game and presenter" : "presentation");
-    // bbport: BB_VK_RECORD_THREAD=0 records on the calling thread.
+    // bbport: BB_VK_RECORD_THREAD=0 records on the calling thread. For non-Bloodborne titles
+    // (Project DIVA FT) with async EOP labels, deferred Vulkan recording threads force
+    // WaitDeferredSignals stalls (~40% of GPU thread time) at submission end, so default to
+    // direct recording unless BB_VK_RECORD_THREAD=1 or BB_VK_RECORD_THREADS>=1 is requested.
     const char* env = std::getenv("BB_VK_RECORD_THREAD");
-    if (threaded_recording && !(env && env[0] == '0')) {
+    const char* env_threads = std::getenv("BB_VK_RECORD_THREADS");
+    const bool diva_default_direct =
+        !Game::Active() && !(env && env[0] == '1') && !(env_threads && std::atoi(env_threads) > 0);
+    if (threaded_recording && !(env && env[0] == '0') && !diva_default_direct) {
         record_chunk = AcquireChunk();
         ordered_chunk = AcquireChunk();
         // A segment of ~64 KiB of closures is ~60 draws: a frame of ~700 draws gives each

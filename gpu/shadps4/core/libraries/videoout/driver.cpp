@@ -24,6 +24,7 @@
 #include "bbport_fault.h"
 #include "bbport_heap_sites.h"
 #include "bbport_wait_trace.h"
+#include "game_profile.h"
 #include "video_core/renderer_vulkan/vk_frame_capture.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "common/debug.h"
@@ -1170,8 +1171,8 @@ bool VideoOutDriver::SubmitFlip(VideoOutPort* port, s32 index, s64 flip_arg,
 
         if (is_eop) {
             ++port->flip_status.gc_queue_num;
-        } else if (index != -1) {
-            // bbport: EOP flips were counted in sceVideoOutSubmitEopFlip.
+        }
+        if (index != -1 && index < static_cast<s32>(MaxDisplayBuffers)) {
             port->flips_in_flight[index].fetch_add(1);
         }
         ++port->flip_status.flip_pending_num; // integral GPU and CPU pending flips counter
@@ -1219,8 +1220,15 @@ void VideoOutDriver::SubmitFlipInternal(VideoOutPort* port, s32 index, s64 flip_
 }
 
 void VideoOutDriver::PresentThread(std::stop_token token) {
-    const std::chrono::nanoseconds vblank_period(1000000000 /
-                                                 EmulatorSettings.GetVblankFrequency());
+    // bbport: for non-Bloodborne 60 FPS rhythm titles (Project DIVA FT), use a 240 Hz internal
+    // vblank tick with immediate flips and catch-up 60 FPS pacing by default (override with
+    // BB_STRICT_VBLANK=1). This keeps menus/2D/songs locked at exact 60.0 FPS (1.0x speed)
+    // while preventing a 17 ms 3D frame from falling off the 60 -> 30 Hz V-Sync cliff.
+    static const bool diva_smooth_60 = !Game::Active() &&
+                                       !EmulatorSettingsImpl::Flag("BB_STRICT_VBLANK", false);
+    const u32 vblank_hz = diva_smooth_60 ? std::max(EmulatorSettings.GetVblankFrequency(), 240u)
+                                         : EmulatorSettings.GetVblankFrequency();
+    const std::chrono::nanoseconds vblank_period(1000000000 / vblank_hz);
 
     Common::SetCurrentThreadName("shadPS4:PresentThread");
     Common::SetCurrentThreadRealtime(vblank_period);
@@ -1233,9 +1241,16 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
     // frame time at 30 FPS).
     static const bool catch_up = [] {
         const char* env = std::getenv("BB_PACE_CATCHUP");
-        return env && env[0] == '1';
+        if (env) {
+            return env[0] == '1';
+        }
+        return diva_smooth_60;
     }();
-    const u32 frame_limit = EmulatorSettings.GetFrameLimit();
+    const u32 raw_limit = EmulatorSettings.GetFrameLimit();
+    const u32 frame_limit =
+        (diva_smooth_60 && raw_limit == 0 && !EmulatorSettingsImpl::Flag("BB_UNCAPPED_DIVA", false))
+            ? 60u
+            : raw_limit;
     const auto frame_period = frame_limit ? std::chrono::nanoseconds(1000000000 / frame_limit)
                                           : std::chrono::nanoseconds(0);
     auto next_flip = std::chrono::steady_clock::now();
@@ -1244,8 +1259,8 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
         return catch_up ? std::max(slot + frame_period, at - frame_period)
                         : std::max(slot, at) + frame_period;
     };
-    std::printf("VideoOut: vblank %u Hz, frame limit %u FPS\n",
-                EmulatorSettings.GetVblankFrequency(), frame_limit);
+    std::printf("VideoOut: vblank %u Hz, frame limit %u FPS%s\n", vblank_hz, frame_limit,
+                diva_smooth_60 ? " (DIVA smooth 60)" : "");
 
     const auto receive_request = [this] -> Request {
         std::scoped_lock lk{mutex};
@@ -1260,7 +1275,8 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
     // bbport: with a frame limit or the uncapped presets a queued flip is presented as soon as
     // it arrives and its slot allows (no limit: at once), between vblanks, instead of on the
     // next vblank tick.
-    const bool immediate_flips = frame_limit != 0 || EmulatorSettings.IsUncappedVblank();
+    const bool immediate_flips =
+        frame_limit != 0 || diva_smooth_60 || EmulatorSettings.IsUncappedVblank();
 
     while (!token.stop_requested()) {
         timer.Start();

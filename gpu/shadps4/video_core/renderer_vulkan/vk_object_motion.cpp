@@ -8,6 +8,7 @@
 #include <vk_mem_alloc.h>
 #include "bbport_settings.h"
 #include "bbport_toggles.h"
+#include "game_profile.h"
 #include "shader_recompiler/runtime_info.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -53,8 +54,10 @@ ObjectMotion::ObjectMotion(const Instance& instance_, Scheduler& scheduler_)
     : instance{instance_}, scheduler{scheduler_} {
     // Pipeline selection limits the extra attachment and vertex stores to likely
     // animated draws. A setting or environment override can still disable the path.
+    const char* om_env = std::getenv("BB_OBJECT_MOTION");
     if (!BbSettings::Get().object_motion ||
-        BbSettings::Get().upscaler == BbSettings::UpscalerOff) {
+        BbSettings::Get().upscaler == BbSettings::UpscalerOff ||
+        (!Game::Active() && !(om_env && om_env[0] == '1'))) {
         std::puts("Object motion: off (enable in menu or BB_OBJECT_MOTION=1)");
         return;
     }

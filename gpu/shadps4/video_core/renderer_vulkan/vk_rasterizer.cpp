@@ -112,7 +112,15 @@ Rasterizer::~Rasterizer() = default;
 bool Rasterizer::HonestLabels() {
     static const bool on = [] {
         const char* env = std::getenv("BB_HONEST_LABELS");
-        const bool enabled = (env && env[0] == '1') || VideoCore::GuestInPlace();
+        // bbport: for non-Bloodborne titles (Project DIVA FT), the flips_in_flight
+        // deadlock is fixed so async EOP labels (matching upstream shadPS4) are safe and
+        // unlock full CPU/GPU overlap (~37 -> 60 FPS at 720p). Existing launcher APKs
+        // hardcode BB_HONEST_LABELS=1, so only enable honest labels for DIVA when
+        // explicitly forced via BB_HONEST_LABELS=force (or GuestInPlace).
+        const bool enabled =
+            Game::Active()
+                ? ((env && env[0] == '1') || VideoCore::GuestInPlace())
+                : ((env && std::string_view{env} == "force") || VideoCore::GuestInPlace());
         if (enabled) {
             std::printf("GPU: fences written when the GPU has finished the work before them "
                         "(BB_HONEST_LABELS=1)\n");
@@ -1702,7 +1710,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     const auto& regs = Regs();
     // bbport: the pass copying a finished frame to a display buffer; the previous draw's
     // target is that frame.
-    if (camera_motion->Enabled() && regs.color_buffers[0] &&
+    if (regs.color_buffers[0] &&
         FrameCapture::IsDisplayBuffer(regs.color_buffers[0].Address())) {
         scene_started = false;
         // bbport: proxies of targets the texture cache evicted, about once a second (upstream
@@ -1713,14 +1721,18 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             last_cleanup_frame = frame;
             scene_targets->CleanupStaleEntries();
         }
-        upscaler->OnDisplayPassStart(); // bbport: a scaled frame without UI (cinematics)
-        camera_motion->OnDisplayPass(cb_descs[0].first);
+        if (camera_motion->Enabled()) {
+            upscaler->OnDisplayPassStart(); // bbport: a scaled frame without UI (cinematics)
+            camera_motion->OnDisplayPass(cb_descs[0].first);
+        }
         if (upscaler->OnFrameStart()) {
             object_motion->InvalidateHistory();
             camera_motion->InvalidateHistory();
         }
-        camera_motion->SetJitter(upscaler->Jitter());
-        object_motion->OnFrameStart();
+        if (camera_motion->Enabled()) {
+            camera_motion->SetJitter(upscaler->Jitter());
+            object_motion->OnFrameStart();
+        }
         NoteFrameStart();
         static const char* scene_debug = std::getenv("BB_SCENE_DEBUG");
         scene_debug_frame = scene_debug && std::remove(scene_debug) == 0;
@@ -2124,6 +2136,111 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
             });
         }
     };
+    // Fast path for DIVA's pure GPU fill/clear compute shader (cs 0x900ef98d):
+    // replaces 65280-workgroup scalar color-target clear dispatches + 16.7 MB RefreshImage uploads
+    // with hardware vkCmdClearColorImage. Never intercepts HTILE/CMASK metadata (which must flow
+    // to IsComputeMetaClear -> ClearMeta) or non-color / depth / MSAA / mipmapped targets.
+    // Disable with BB_FAST_CLEAR_CS=0.
+    static const bool fast_clear_cs = [] {
+        const char* env = std::getenv("BB_FAST_CLEAR_CS");
+        return !(env && env[0] == '0');
+    }();
+    if (fast_clear_cs && cs.pgm_hash == 0x900ef98dull && cs.buffers.size() >= 3) {
+        const auto b0 = cs.buffers[0].GetSharp(cs);
+        const auto b1 = cs.buffers[1].GetSharp(cs);
+        const auto b2 = cs.buffers[2].GetSharp(cs);
+        u32 s0_count = 0, s0_mask = 0xFFFFFFFFu;
+        if (b0.base_address && memory->IsValidGpuMapping(b0.base_address, 8)) {
+            std::memcpy(&s0_count, reinterpret_cast<const void*>(b0.base_address), 4);
+            std::memcpy(&s0_mask, reinterpret_cast<const void*>(b0.base_address + 4), 4);
+        }
+        const u32 eff_count = std::min(s0_count, cs_program.user_data[6]);
+        const u64 bytes = u64(eff_count) * 4ull;
+        const VAddr dst_addr = b2.base_address;
+        if (bytes >= 4 && dst_addr && !texture_cache.IsMeta(dst_addr) &&
+            (s0_mask == 0u || s0_mask == 1u) && b1.base_address &&
+            memory->IsValidGpuMapping(b1.base_address, s0_mask == 1u ? 8 : 4)) {
+            u32 val0 = 0, val1 = 0;
+            std::memcpy(&val0, reinterpret_cast<const void*>(b1.base_address), 4);
+            if (s0_mask == 1u) {
+                std::memcpy(&val1, reinterpret_cast<const void*>(b1.base_address + 4), 4);
+            } else {
+                val1 = val0;
+            }
+            auto fp16_to_f32 = [](u16 h) -> float {
+                const u32 sign = u32(h >> 15) << 31;
+                const u32 exp = (h >> 10) & 0x1Fu;
+                const u32 mant = h & 0x3FFu;
+                u32 bits = 0;
+                if (exp == 0) {
+                    if (mant == 0) bits = sign;
+                    else {
+                        float v = static_cast<float>(mant) * (1.0f / 16777216.0f);
+                        return sign ? -v : v;
+                    }
+                } else if (exp == 31) {
+                    bits = sign | 0x7F800000u | (mant << 13);
+                } else {
+                    bits = sign | ((exp + 112u) << 23) | (mant << 13);
+                }
+                float f;
+                std::memcpy(&f, &bits, 4);
+                return f;
+            };
+            const auto img_id = texture_cache.FindImageFromRange(dst_addr, bytes, false);
+            if (img_id) {
+                auto& img = texture_cache.GetImage(img_id);
+                const auto fmt = img.info.pixel_format;
+                const bool is_rgba16f = (fmt == vk::Format::eR16G16B16A16Sfloat && s0_mask == 1u);
+                const bool is_rgba8 =
+                    (s0_mask == 0u) &&
+                    (fmt == vk::Format::eR8G8B8A8Unorm ||
+                     (fmt == vk::Format::eR8G8B8A8Srgb && (val0 == 0u || val0 == 0xFFFFFFFFu)));
+                if (img.info.guest_address == dst_addr && img.info.guest_size == bytes &&
+                    !img.info.props.is_depth && img.info.num_samples == 1 &&
+                    (is_rgba16f || is_rgba8) && img.info.resources.levels == 1 &&
+                    img.info.resources.layers == 1) {
+                    vk::ClearColorValue clear{};
+                    if (is_rgba16f) {
+                        clear.float32 = std::array<float, 4>{
+                            fp16_to_f32(u16(val0 & 0xFFFFu)),
+                            fp16_to_f32(u16(val0 >> 16)),
+                            fp16_to_f32(u16(val1 & 0xFFFFu)),
+                            fp16_to_f32(u16(val1 >> 16)),
+                        };
+                    } else {
+                        clear.float32 = std::array<float, 4>{
+                            float(val0 & 0xFFu) / 255.0f,
+                            float((val0 >> 8) & 0xFFu) / 255.0f,
+                            float((val0 >> 16) & 0xFFu) / 255.0f,
+                            float((val0 >> 24) & 0xFFu) / 255.0f,
+                        };
+                    }
+                    scheduler.EndRendering();
+                    // Avoid stale proxy resolve before clearing: clear proxy directly if tracked.
+                    const bool had_proxy = img.scene_proxy;
+                    img.scene_proxy = false;
+                    runtime.Transit(&img, vk::ImageLayout::eTransferDstOptimal,
+                                    vk::PipelineStageFlagBits2::eTransfer,
+                                    vk::AccessFlagBits2::eTransferWrite);
+                    runtime.FlushBarriers();
+                    img.scene_proxy = had_proxy;
+                    const vk::Image vk_img = img.GetImage();
+                    const vk::ImageSubresourceRange range{vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
+                    scheduler.Record([vk_img, clear, range](vk::CommandBuffer cmd) {
+                        cmd.clearColorImage(vk_img, vk::ImageLayout::eTransferDstOptimal, clear, range);
+                    });
+                    if (had_proxy) {
+                        scene_targets->OnNativeColorClear(img, clear);
+                    }
+                    img.flags &= ~(VideoCore::ImageFlagBits::Dirty | VideoCore::ImageFlagBits::GpuDirty);
+                    img.flags |= VideoCore::ImageFlagBits::GpuModified;
+                    img.NoteGpuWritten();
+                    return;
+                }
+            }
+        }
+    }
     if (upscaler->Enabled()) {
         upscaler->OnDispatch(cs.pgm_hash);
     }
@@ -4035,10 +4152,34 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
     const auto& regs = Regs();
     const auto& key = pipeline->GetGraphicsKey();
     if (std::popcount(key.mrt_mask & 0x7f) >= 5 && db_desc.first &&
-        scene_targets->EligibleScene(texture_cache.GetImage(db_desc.first))) scene_started = true;
+        scene_targets->EligibleScene(texture_cache.GetImage(db_desc.first))) {
+        scene_started = true;
+    } else if (!Game::Active() && scene_targets->Reduced()) {
+        // Generic/DIVA scene scaling: DIVA renders 3D & post-process to 1920x1088 / 960x544
+        // and shadow maps to 2048x2048, while writing final UI/present to 1920x1080 sRGB.
+        if (db_desc.first && scene_targets->Eligible(texture_cache.GetImage(db_desc.first))) {
+            scene_started = true;
+        } else if (cb_descs[0].first) {
+            const auto& cb0 = texture_cache.GetImage(cb_descs[0].first);
+            if (((cb0.info.size.width == 1920 && cb0.info.size.height == 1088) ||
+                 (cb0.info.size.width == 960 && cb0.info.size.height == 544) ||
+                 (cb0.info.size.width == 2048 && cb0.info.size.height == 2048)) &&
+                scene_targets->Eligible(cb0)) {
+                scene_started = true;
+            }
+        }
+    }
     // A proxy attachment cannot represent MSAA or a feedback loop that reads the
     // same image through the guest's native descriptor during this draw.
     bool reduced = scene_started && upscaler->RasterScaling() && key.num_samples == 1;
+    if (reduced && !Game::Active() && !db_desc.first && cb_descs[0].first) {
+        const auto& cb0 = texture_cache.GetImage(cb_descs[0].first);
+        if (cb0.info.size.height == 1080 &&
+            (cb0.info.pixel_format == vk::Format::eR8G8B8A8Srgb ||
+             cb0.info.pixel_format == vk::Format::eB8G8R8A8Srgb)) {
+            reduced = false; // Keep final 1920x1080 sRGB display/UI pass crisp at native resolution.
+        }
+    }
     // BB_SCENE_DEBUG=<file>: once the file exists, why the passes of one frame keep the
     // native size (see NoteFrameStart).
     const bool debug_pass = scene_debug_frame && scene_started;
@@ -4093,7 +4234,23 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
         }
         std::printf("Scene pass: reduced %d %s\n", reduced, why.c_str());
     }
-    push_data.scene_size = reduced ? SceneResolution::Pack(scene_targets->Size()) : 0;
+    if (reduced) {
+        SceneResolution::Size frag_size = scene_targets->Size();
+        if (pass_size && !Game::Active()) {
+            const u32 ref_w = cb_descs[0].first
+                                  ? texture_cache.GetImage(cb_descs[0].first).info.size.width
+                                  : (db_desc.first
+                                         ? texture_cache.GetImage(db_desc.first).info.size.width
+                                         : 1920u);
+            if (ref_w == 2048u && pass_size->width > 0) {
+                const u32 ratio = std::max(1u, 2048u / pass_size->width);
+                frag_size = {1920u / ratio, 1080u / ratio};
+            }
+        }
+        push_data.scene_size = SceneResolution::Pack(frag_size);
+    } else {
+        push_data.scene_size = 0;
+    }
     if (BbStats::enabled) {
         BbStats::reduced_draws.fetch_add(reduced, std::memory_order_relaxed);
         BbStats::scene_draws.fetch_add(scene_started, std::memory_order_relaxed);
@@ -4321,12 +4478,18 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
     }
 
     if (reduced) {
-        // Half-resolution passes keep the scene's factor (proxy / native = scene / 1920).
+        // Keep exact per-pass viewport/scissor ratio (supports both 1920x1088 and 2048x2048 shadows).
         const auto size = scene_targets->Size();
         const auto proxy = pass_size.value_or(size);
+        const u32 native_w = state.width;
+        const u32 native_h = state.height;
         state.width = proxy.width;
         state.height = proxy.height;
-        target_scale = {float(size.width) / 1920.0f, float(size.height) / 1080.0f};
+        if (!Game::Active() && native_w == 2048u && native_h == 2048u) {
+            target_scale = {float(proxy.width) / 2048.0f, float(proxy.height) / 2048.0f};
+        } else {
+            target_scale = {float(size.width) / 1920.0f, float(size.height) / 1080.0f};
+        }
         ui_placement = {};
     }
     if (FrameCapture::Active()) {

@@ -91,7 +91,16 @@ if [[ ! -f out/libatrac9.a || -n $(find third_party/LibAtrac9/C/src -newer out/l
     for source in "${atrac9[@]}"; do "$CC" -std=c99 -O2 -g -w -c "$source" -o "out/atrac9/$(basename "${source%.c}").o"; done
     ar rcs out/libatrac9.a out/atrac9/*.o
 fi
-"$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread -no-pie "${includes[@]}" -I. -Isrc src/probe.c "${runtime[@]}" src/vulkan_smoke.c out/libatrac9.a -lm "${gpu[@]}" "${cpu[@]}" "${libraries[@]}" -o out/bb-probe
+CXX=${CXX:-$(command -v c++ || command -v clang++ || command -v g++)}
+mkdir -p out/ngs2 out/c src/ngs2_compat/core/libraries
+ln -sfn ../../../ngs2 src/ngs2_compat/core/libraries/ngs2
+for source in src/probe.c "${runtime[@]}" src/vulkan_smoke.c; do
+    "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread "${includes[@]}" -I. -Isrc -c "$source" -o "out/c/$(basename "${source%.c}").o"
+done
+for source in src/ngs2_bridge.cpp src/ngs2/ngs2_impl.cpp src/ngs2/ngs2_mastering.cpp src/ngs2/ngs2_sampler.cpp; do
+    "$CXX" -std=c++23 -O2 -g -pthread -Isrc/ngs2_compat -Isrc -c "$source" -o "out/ngs2/$(basename "${source%.cpp}").o"
+done
+"$CXX" -pthread -no-pie out/c/*.o out/ngs2/*.o out/libatrac9.a -lm "${gpu[@]}" "${cpu[@]}" "${libraries[@]}" -o out/bb-probe
 echo "Built $PWD/out/bb-probe"
 # GPU check for run.sh (live_resolution=auto) and the launcher's gamepad list (--gamepads).
 "$CC" -std=c11 -O2 -Wall -Wextra -Werror "${includes[@]}" tools/gpu_capabilities.c "${libraries[@]}" -o out/bb-gpu-capabilities

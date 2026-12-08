@@ -13,6 +13,7 @@
 #include <unistd.h>
 #include "video_core/renderer_vulkan/vk_breadcrumbs.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
+#include "game_profile.h"
 
 extern "C" int runtime_memory_vma_info(uintptr_t address, int* prot, int* type, uintptr_t* end);
 
@@ -124,7 +125,10 @@ u32 ReadMarker(u32 stream) {
 
 void Init(const Instance& instance) {
     const char* env = std::getenv("BB_BREADCRUMBS");
-    if (env && env[0] == '0') {
+    // bbport: on non-Bloodborne mobile titles (Project DIVA FT), default breadcrumbs off to
+    // avoid ~400 per-draw VK_AMD_buffer_marker BOTTOM_OF_PIPE writes on Turnip; set
+    // BB_BREADCRUMBS=1 to re-enable for hang debugging.
+    if ((env && env[0] == '0') || (!Game::Active() && !(env && env[0] == '1'))) {
         return;
     }
     if (!instance.IsBufferMarkerSupported()) {

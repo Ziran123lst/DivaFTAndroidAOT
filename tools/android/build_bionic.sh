@@ -89,7 +89,9 @@ fi
 cp -f "$llvm/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" "$out/lib/"
 
 cc=("$llvm/bin/aarch64-linux-android$api-clang" -fuse-ld=lld)
-mkdir -p "$out/atrac9"
+cxx=("$llvm/bin/aarch64-linux-android$api-clang++" -fuse-ld=lld)
+mkdir -p "$out/atrac9" "$out/ngs2" "$out/c" src/ngs2_compat/core/libraries
+ln -sfn ../../../ngs2 src/ngs2_compat/core/libraries/ngs2
 for source in third_party/LibAtrac9/C/src/*.c; do
     "${cc[@]}" -std=c99 -O2 -g -w -fPIC -c "$source" -o "$out/atrac9/$(basename "${source%.c}").o"
 done
@@ -97,9 +99,16 @@ done
 # PIE (Android requires it; the PC build is -no-pie for its brk heap, see src/probe.c main),
 # -rdynamic: libbbgpu resolves runtime_* symbols against the executable. Linked against the NDK
 # sysroot only: no libvulkan, no loader of ours.
-links=(-L"$out/lib" -lbbgpu -lbbcpu -Wl,-rpath,'$ORIGIN/../lib' -rdynamic -pie)
-"${cc[@]}" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread -I"$prefix/include" -I. -Isrc \
-    src/probe.c src/runtime*.c src/vulkan_smoke.c "$out/libatrac9.a" -lm "${links[@]}" \
+for source in src/probe.c src/runtime*.c src/vulkan_smoke.c; do
+    "${cc[@]}" -std=c11 -O2 -g -Wall -Wextra -Werror -fPIE -pthread -I"$prefix/include" -I. -Isrc \
+        -c "$source" -o "$out/c/$(basename "${source%.c}").o"
+done
+for source in src/ngs2_bridge.cpp src/ngs2/ngs2_impl.cpp src/ngs2/ngs2_mastering.cpp src/ngs2/ngs2_sampler.cpp; do
+    "${cxx[@]}" -std=c++23 -O2 -g -fPIE -pthread -Isrc/ngs2_compat -Isrc \
+        -c "$source" -o "$out/ngs2/$(basename "${source%.cpp}").o"
+done
+links=(-L"$out/lib" -lbbgpu -lbbcpu -Wl,-rpath,'$ORIGIN:$ORIGIN/../lib' -rdynamic -pie)
+"${cxx[@]}" -pthread "$out"/c/*.o "$out"/ngs2/*.o "$out/libatrac9.a" -lm -ldl "${links[@]}" \
     -o "$out/bin/bb-probe"
 "${cc[@]}" -std=c11 -O2 -Wall -Wextra -Werror tools/android/kgsl_chip_id.c -pie -o "$out/bin/kgsl-chip-id"
 # bb-prepare: the game-preparation step (port of prepare_game.py), no Python or rootfs on the device.

@@ -241,6 +241,13 @@ public:
     /// the last submission is BB_HONEST_FLUSH_US (1000) old: the GPU starts on it as the hardware
     /// would, instead of at the end of the frame, and the guest's mid-frame waits end sooner.
     void SubmitForSignals();
+    /// Immediately publishes queued signals on the current stage and flushes to the GPU.
+    void FlushForInterrupt() {
+        PublishSignals();
+        if (HasUnsubmittedSignals()) {
+            Flush();
+        }
+    }
     /// bbport BB_PIPE_SIGNALS (default on with honest labels; 0: off): on the GPU command thread with
     /// the draw pipe, fences, the GPU idle and frame signals and the submissions for them are
     /// handed to the draw recording thread as ordered tasks instead of that thread being drained

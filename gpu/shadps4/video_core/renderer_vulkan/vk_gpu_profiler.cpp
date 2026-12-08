@@ -73,21 +73,35 @@ void GpuProfiler::BeginFrame() {
 
 void GpuProfiler::Collect(u32 which) {
     const u32 count = used[which];
-    std::vector<u64> stamps(count);
-    // Four frames on this is complete unless the GPU lags that far: then wait for it.
+    std::vector<u64> stamps(count * 2);
     const auto result = device.getQueryPoolResults(
-        *pool, which * SliceQueries, count, count * sizeof(u64), stamps.data(), sizeof(u64),
-        vk::QueryResultFlagBits::e64 | vk::QueryResultFlagBits::eWait);
-    if (result != vk::Result::eSuccess) {
+        *pool, which * SliceQueries, count, stamps.size() * sizeof(u64), stamps.data(),
+        2 * sizeof(u64), vk::QueryResultFlagBits::e64 | vk::QueryResultFlagBits::eWithAvailability);
+    if (result != vk::Result::eSuccess && result != vk::Result::eNotReady) {
         return;
     }
+    bool any = false;
     for (u32 i = 0; i + 1 < count; ++i) {
-        const double ms = double(stamps[i + 1] - stamps[i]) * period_ns / 1e6;
+        if (stamps[i * 2 + 1] == 0 || stamps[(i + 1) * 2 + 1] == 0) {
+            continue;
+        }
+        const u64 t0 = stamps[i * 2];
+        const u64 t1 = stamps[(i + 1) * 2];
+        if (t1 < t0) {
+            continue;
+        }
+        const double ms = double(t1 - t0) * period_ns / 1e6;
+        if (ms > 1000.0) {
+            continue;
+        }
         auto& total = totals[keys[which][i]];
         total.ms += ms;
         ++total.segments;
+        any = true;
     }
-    ++frames;
+    if (any) {
+        ++frames;
+    }
 }
 
 void GpuProfiler::Print() {

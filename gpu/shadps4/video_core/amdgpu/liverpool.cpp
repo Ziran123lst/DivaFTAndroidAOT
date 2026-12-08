@@ -483,6 +483,11 @@ void RunEventWriteEop(Vulkan::Rasterizer& rasterizer, const u8* data) {
         }
         rasterizer.SignalAfterGpu([eop, seq] { SignalEop(eop, seq); },
                                   writes ? reinterpret_cast<VAddr>(eop.Address<u8>()) : 0, value);
+        // When the guest requests a GfxEop interrupt, it is about to block on EOP QUEUE:
+        // submit immediately instead of waiting for the 200 us idle timeout (+ Android timer slack).
+        if (eop.int_sel.Value() != InterruptSelect::None) {
+            rasterizer.FlushForInterrupt();
+        }
         return;
     }
     // Guest memory copies on the copy threads precede the fence the guest sees.
