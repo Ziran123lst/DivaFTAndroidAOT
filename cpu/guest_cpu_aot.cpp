@@ -654,6 +654,206 @@ bool IsUnitEntry(uint64_t offset) {
     return true;
 }
 
+// Same class of missing switch targets in DIVA's in-game pause menu / volume settings (+0x128aa0):
+// case 6 (+0x128cce: volume settings UI & sliders 0..6), case 7 (+0x128cfa: exit anim wait),
+// and case 8 (+0x128d12: close volume menu). Guarded by exact 8-byte signature at +0x128cce.
+[[gnu::noinline]] bool DivaPauseVolumeFallback(GuestState* s, uint64_t offset) {
+    if (offset != 0x128cce && offset != 0x128cfa && offset != 0x128d12) return false;
+    if (E.size < 0x804000) return false;
+    static constexpr unsigned char sig[8] = {0xbe, 0x03, 0x00, 0x00, 0x00, 0xba, 0x03, 0x00};
+    if (std::memcmp(reinterpret_cast<const void*>(E.base + 0x128cce), sig, sizeof(sig)) != 0) return false;
+
+    auto CallGuest = [&](uint64_t callee_off, uint64_t ret_off) {
+        s->gregs[RSP] -= 8;
+        *reinterpret_cast<uint64_t*>(s->gregs[RSP]) = E.base + ret_off;
+        s->rip = E.base + callee_off;
+        if (UnitFn u = Lookup(callee_off)) u(s);
+        else Slow(s, E.base + callee_off, false);
+    };
+    auto LoadXmm0F32 = [&](uint64_t off) {
+        std::memset(s->xmm.sse.data[0], 0, 16);
+        std::memcpy(s->xmm.sse.data[0], reinterpret_cast<const void*>(E.base + off), 4);
+        std::memset(s->avx_high[0], 0, 16);
+    };
+    auto EpilogueRet0 = [&]() {
+        s->gregs[RBX] = 0;
+        s->gregs[RAX] = 0;
+        s->gregs[RSP] += 8;
+        s->gregs[RBX] = *reinterpret_cast<uint64_t*>(s->gregs[RSP]); s->gregs[RSP] += 8;
+        s->gregs[R14] = *reinterpret_cast<uint64_t*>(s->gregs[RSP]); s->gregs[RSP] += 8;
+        s->gregs[R15] = *reinterpret_cast<uint64_t*>(s->gregs[RSP]); s->gregs[RSP] += 8;
+        s->gregs[RBP] = *reinterpret_cast<uint64_t*>(s->gregs[RSP]); s->gregs[RSP] += 8;
+        s->rip        = *reinterpret_cast<uint64_t*>(s->gregs[RSP]); s->gregs[RSP] += 8;
+    };
+
+    const uint64_t r15 = s->gregs[R15];
+    const uint64_t r14 = s->gregs[R14];
+
+    if (offset == 0x128cfa) {
+        const int64_t row = *reinterpret_cast<int32_t*>(r15 + 0x110);
+        s->gregs[RDI] = *reinterpret_cast<uint32_t*>(r15 + 0xa8 + row * 4);
+        CallGuest(0x207030, 0x128d0e);
+        if ((s->gregs[RAX] & 0xff) == 0) {
+            EpilogueRet0();
+            return true;
+        }
+        offset = 0x128d12;
+    }
+    if (offset == 0x128d12) {
+        s->gregs[RSI] = 1;
+        s->gregs[RDI] = r15;
+        CallGuest(0x12a6e0, 0x128d1f);
+        s->gregs[RSI] = 1;
+        s->gregs[RDI] = r15;
+        CallGuest(0x12a080, 0x128d2c);
+        *reinterpret_cast<uint32_t*>(r15 + 0x68) = 0;
+        EpilogueRet0();
+        return true;
+    }
+
+    // offset == 0x128cce (case 6: Volume Settings screen)
+    auto PlaySeAndUi = [&](uint32_t ui_cmd) {
+        s->gregs[RSI] = ui_cmd;
+        s->gregs[RDI] = r15;
+        CallGuest(0x12a6e0, 0x12947f);
+        LoadXmm0F32(0x802f80);
+        s->gregs[RDI] = E.base + 0x8032bd;
+        CallGuest(0x67e620, 0x129493);
+    };
+
+    // 1. Check D-Pad Up / Down / Confirm / Cancel
+    s->gregs[RSI] = 3; s->gregs[RDX] = 3; s->gregs[RDI] = r14;
+    CallGuest(0x1ef0e0, 0x128ce0);
+    bool moved = false;
+    if ((s->gregs[RAX] & 0xff) != 0) {
+        int32_t cur = *reinterpret_cast<int32_t*>(r15 + 0x110);
+        *reinterpret_cast<int32_t*>(r15 + 0x110) = (cur > 0) ? (cur - 1) : 7;
+        moved = true;
+    } else {
+        s->gregs[RSI] = 4; s->gregs[RDX] = 3; s->gregs[RDI] = r14;
+        CallGuest(0x1ef0e0, 0x128d55);
+        if ((s->gregs[RAX] & 0xff) != 0) {
+            int32_t cur = *reinterpret_cast<int32_t*>(r15 + 0x110);
+            *reinterpret_cast<int32_t*>(r15 + 0x110) = (cur <= 6) ? (cur + 1) : 0;
+            moved = true;
+        }
+    }
+    if (moved) {
+        s->gregs[RSI] = 2; s->gregs[RDI] = r15;
+        CallGuest(0x12a6e0, 0x128d83);
+        LoadXmm0F32(0x802f80);
+        s->gregs[RDI] = E.base + 0x803172;
+        CallGuest(0x67e620, 0x128d97);
+    } else {
+        s->gregs[RSI] = 10; s->gregs[RDX] = 3; s->gregs[RDI] = r14;
+        CallGuest(0x1eef40, 0x128e7f);
+        if ((s->gregs[RAX] & 0xff) != 0) {
+            if (*reinterpret_cast<uint32_t*>(r15 + 0x110) == 7) {
+                s->gregs[RSI] = 3; s->gregs[RDI] = r15;
+                CallGuest(0x12a6e0, 0x128ea2);
+                LoadXmm0F32(0x802f80);
+                s->gregs[RSI] = E.base + 0x8030ee;
+                s->gregs[RDI] = 1;
+                CallGuest(0x67e630, 0x128ebb);
+                *reinterpret_cast<uint32_t*>(r15 + 0x68) = 7;
+            }
+        } else {
+            s->gregs[RSI] = 9; s->gregs[RDX] = 3; s->gregs[RDI] = r14;
+            CallGuest(0x1eef40, 0x1291b3);
+            if ((s->gregs[RAX] & 0xff) != 0) {
+                LoadXmm0F32(0x802f80);
+                s->gregs[RSI] = E.base + 0x8030ee;
+                s->gregs[RDI] = 1;
+                CallGuest(0x67e630, 0x1291d4);
+                *reinterpret_cast<uint32_t*>(r15 + 0x68) = 8;
+            }
+        }
+    }
+
+    // 2. Inner switch on row (0..6): adjust volume sliders / toggles
+    const uint32_t row = *reinterpret_cast<uint32_t*>(r15 + 0x110);
+    if (row <= 2 || row == 5 || row == 6) {
+        const uint32_t field_off = (row == 0) ? 0x118 : (row == 1) ? 0x11c :
+                                   (row == 2) ? 0x120 : (row == 5) ? 0x12c : 0x130;
+        int delta = 0;
+        s->gregs[RSI] = 5; s->gregs[RDX] = 3; s->gregs[RDI] = r14;
+        CallGuest(0x1ef0e0, 0x128dca);
+        if ((s->gregs[RAX] & 0xff) != 0) {
+            delta = -1;
+        } else {
+            s->gregs[RSI] = 6; s->gregs[RDX] = 3; s->gregs[RDI] = r14;
+            CallGuest(0x1ef0e0, 0x1291f3);
+            if ((s->gregs[RAX] & 0xff) != 0) delta = +1;
+        }
+        if (delta != 0) {
+            if (row == 5 || row == 6) {
+                CallGuest(0x72e5a0, 0x1290a1);
+                *reinterpret_cast<uint8_t*>(s->gregs[RAX] + 0x2d1c0) = 0;
+            }
+            int32_t* slot = reinterpret_cast<int32_t*>(r15 + field_off);
+            const int32_t old_val = *slot;
+            *reinterpret_cast<uint32_t*>(r15 + 0x114) = row;
+            *slot = old_val + delta;
+            s->gregs[RDX] = r15 + field_off;
+            s->gregs[RSI] = row;
+            s->gregs[RDI] = r15;
+            CallGuest(0x12afc0, 0x128dff);
+            if (*slot != old_val) {
+                if (row == 0 && delta < 0) {
+                    *reinterpret_cast<uint8_t*>(r15 + 0x73) = 1;
+                }
+                PlaySeAndUi(delta < 0 ? 4u : 5u);
+            }
+        }
+    } else if (row == 3 || row == 4) {
+        int dir = 0;
+        s->gregs[RSI] = 5; s->gregs[RDX] = 3; s->gregs[RDI] = r14;
+        CallGuest(0x1eef40, 0x128fd3);
+        if ((s->gregs[RAX] & 0xff) != 0) {
+            dir = -1;
+        } else {
+            s->gregs[RSI] = 6; s->gregs[RDX] = 3; s->gregs[RDI] = r14;
+            CallGuest(0x1eef40, 0x129304);
+            if ((s->gregs[RAX] & 0xff) != 0) dir = +1;
+        }
+        if (dir != 0) {
+            CallGuest(0xe2700, 0x128fe0);
+            CallGuest(0xe4a00, 0x128fe5);
+            CallGuest(0xe4ac0, 0x128fea);
+            const uint64_t cfg = s->gregs[RAX];
+            CallGuest(0xe49d0, 0x128ff2);
+            const uint64_t obj = s->gregs[RAX];
+            CallGuest(0x742850, 0x128ffa);
+            s->gregs[RSI] = *reinterpret_cast<uint32_t*>(s->gregs[RAX] + 0xc);
+            s->gregs[RDI] = obj;
+            CallGuest(0xe26b0, 0x129005);
+            const uint32_t r15_off = (row == 3) ? 0x137 : 0x138;
+            const uint32_t cfg_off = (row == 3) ? 2 : 3;
+            uint8_t v = *reinterpret_cast<uint8_t*>(r15 + r15_off) ^ 1u;
+            *reinterpret_cast<uint8_t*>(r15 + r15_off) = v;
+            *reinterpret_cast<uint8_t*>(cfg + cfg_off) = v;
+            CallGuest(0xe4a10, 0x129078);
+            PlaySeAndUi(dir < 0 ? 4u : 5u);
+        }
+    }
+
+    // 3. Tail preview-SE completion check (+0x129493)
+    if (*reinterpret_cast<uint8_t*>(r15 + 0x73) != 0) {
+        const uint32_t idx = *reinterpret_cast<uint32_t*>(r15 + 0x74);
+        s->gregs[RDI] = *reinterpret_cast<uint32_t*>(r15 + 0x88 + uint64_t(idx) * 4);
+        CallGuest(0x207030, 0x1294af);
+        if ((s->gregs[RAX] & 0xff) != 0) {
+            *reinterpret_cast<uint8_t*>(r15 + 0x73) = 0;
+            *reinterpret_cast<uint32_t*>(r15 + 0x74) = 0;
+            s->gregs[RSI] = 6;
+            s->gregs[RDI] = r15;
+            CallGuest(0x12a6e0, 0x1294d1);
+        }
+    }
+    EpilogueRet0();
+    return true;
+}
+
 [[gnu::noinline]] void Slow(GuestState* s, uint64_t target, bool tail) {
     Thread* t = Current();
     for (unsigned hops = 0;; ++hops) {
@@ -693,7 +893,9 @@ bool IsUnitEntry(uint64_t offset) {
     }
     // An instruction boundary inside a function with granular entries (a computed jump the lifter could not resolve, a jump into the middle of a function).
     if (GranularEntry(s, target, t)) return;
-    if (target - E.base < E.size && DivaSaveSwitchFallback(s, target - E.base)) return;
+    if (target - E.base < E.size &&
+        (DivaSaveSwitchFallback(s, target - E.base) ||
+         DivaPauseVolumeFallback(s, target - E.base))) return;
     if (tail && target - E.base < E.text_end && !IsUnitEntry(target - E.base)) {
         // A jump (not a call) into the middle of a unit, which no unit starts: the case of a switch the tool did not resolve whose target lies
         // inside another case body.
