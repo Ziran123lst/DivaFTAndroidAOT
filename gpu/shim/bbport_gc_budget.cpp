@@ -94,10 +94,10 @@ void Watch() {
             m.swap_total ? double(m.swap_total - std::min(m.swap_free, m.swap_total)) /
                                double(m.swap_total) * 100.0
                          : 0.0;
-        const bool critical = m.available < 512 * MiB || swap_used > 80.0 || m.psi_full >= 15.0;
-        const bool tight = critical || m.available < 1024 * MiB || swap_used > 50.0 ||
-                           m.psi_full >= 5.0;
-        const bool relaxed = m.available > 2048 * MiB && swap_used < 40.0 &&
+        const bool critical = m.available < 512 * MiB || swap_used > 90.0 || m.psi_full >= 15.0;
+        const bool tight = critical || m.available < 1024 * MiB ||
+                           (m.available < 1536 * MiB && swap_used > 75.0) || m.psi_full >= 5.0;
+        const bool relaxed = m.available > 1800 * MiB && swap_used < 80.0 &&
                              (m.psi_full < 0.0 || m.psi_full < 1.0);
         u64 next = current;
         if (tight) {

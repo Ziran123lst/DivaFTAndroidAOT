@@ -160,10 +160,116 @@ void PrintIssues(const char* what, u64 issues) {
     std::printf("\n");
 }
 
+struct LiveFrameCapture {
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::atomic<bool> requested{false};
+    bool done = false;
+    bool ok = false;
+    u8* dst = nullptr;
+    u32 max_bytes = 0;
+    u32 width = 0;
+    u32 height = 0;
+    u32 is_bgra = 0;
+};
+LiveFrameCapture g_live_capture;
+
 } // namespace
+
+extern "C" __attribute__((visibility("default"))) int bbgpu_capture_frame_rgba(
+    u8* out_rgba, u32 max_bytes, u32* out_w, u32* out_h, u32* out_is_bgra) {
+    if (!out_rgba || max_bytes == 0) {
+        return 0;
+    }
+    std::unique_lock lk{g_live_capture.mutex};
+    g_live_capture.dst = out_rgba;
+    g_live_capture.max_bytes = max_bytes;
+    g_live_capture.width = 0;
+    g_live_capture.height = 0;
+    g_live_capture.is_bgra = 0;
+    g_live_capture.done = false;
+    g_live_capture.ok = false;
+    g_live_capture.requested.store(true, std::memory_order_release);
+    const bool signaled = g_live_capture.cv.wait_for(
+        lk, std::chrono::milliseconds(1500), [] { return g_live_capture.done; });
+    g_live_capture.requested.store(false, std::memory_order_release);
+    if (!signaled || !g_live_capture.ok) {
+        return 0;
+    }
+    if (out_w) *out_w = g_live_capture.width;
+    if (out_h) *out_h = g_live_capture.height;
+    if (out_is_bgra) *out_is_bgra = g_live_capture.is_bgra;
+    return 1;
+}
 
 void DumpFinalFrameIfDue(const Instance& instance, Scheduler& scheduler, vk::CommandBuffer cmdbuf,
                          vk::Image image, u32 width, u32 height, vk::Format format) {
+    if (g_live_capture.requested.exchange(false, std::memory_order_acq_rel)) {
+        const VkDeviceSize size = VkDeviceSize(width) * height * 4;
+        const bool bgra =
+            format == vk::Format::eB8G8R8A8Unorm || format == vk::Format::eB8G8R8A8Srgb;
+        const VkBufferCreateInfo buffer_ci{
+            .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            .size = size,
+            .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        };
+        const VmaAllocationCreateInfo alloc_ci{
+            .flags = VMA_ALLOCATION_CREATE_MAPPED_BIT |
+                     VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT,
+            .usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+        };
+        VkBuffer buffer{};
+        VmaAllocation allocation{};
+        VmaAllocationInfo info{};
+        if (vmaCreateBuffer(instance.GetAllocator(), &buffer_ci, &alloc_ci, &buffer, &allocation,
+                            &info) == VK_SUCCESS) {
+            const vk::MemoryBarrier2 before{
+                .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+                .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
+                .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
+                .dstAccessMask = vk::AccessFlagBits2::eTransferRead,
+            };
+            cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &before});
+            const vk::BufferImageCopy region{
+                .imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+                .imageExtent = {width, height, 1},
+            };
+            cmdbuf.copyImageToBuffer(image, vk::ImageLayout::eGeneral, buffer, region);
+            const vk::MemoryBarrier2 after{
+                .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
+                .srcAccessMask = vk::AccessFlagBits2::eNone,
+                .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+                .dstAccessMask = vk::AccessFlagBits2::eNone,
+            };
+            cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &after});
+            scheduler.DeferPriorityOperation(
+                [allocator = instance.GetAllocator(), buffer, allocation, info, size, width, height,
+                 bgra] {
+                    vmaInvalidateAllocation(allocator, allocation, 0, VK_WHOLE_SIZE);
+                    {
+                        std::scoped_lock lk{g_live_capture.mutex};
+                        if (g_live_capture.dst && size <= g_live_capture.max_bytes) {
+                            std::memcpy(g_live_capture.dst, info.pMappedData, size);
+                            g_live_capture.width = width;
+                            g_live_capture.height = height;
+                            g_live_capture.is_bgra = bgra ? 1u : 0u;
+                            g_live_capture.ok = true;
+                        }
+                        g_live_capture.done = true;
+                    }
+                    g_live_capture.cv.notify_all();
+                    vmaDestroyBuffer(allocator, buffer, allocation);
+                });
+        } else {
+            {
+                std::scoped_lock lk{g_live_capture.mutex};
+                g_live_capture.done = true;
+                g_live_capture.ok = false;
+            }
+            g_live_capture.cv.notify_all();
+        }
+    }
+
     static const char* trigger = std::getenv("BB_FINAL_DUMP_TRIGGER");
     static int index = 0;
     if (!trigger || std::remove(trigger) != 0) {

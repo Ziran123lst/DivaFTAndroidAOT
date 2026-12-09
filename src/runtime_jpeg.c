@@ -436,6 +436,31 @@ static ABI int32_t jpeg_enc_delete(JpegEncHandle *handle) {
     return JPEG_OK;
 }
 
+/* Weakly resolved from libbbgpu.so so headless/unit tests still link cleanly. */
+extern int bbgpu_capture_frame_rgba(uint8_t *out_rgba, uint32_t max_bytes,
+                                    uint32_t *out_w, uint32_t *out_h,
+                                    uint32_t *out_is_bgra) __attribute__((weak));
+
+static int buffer_is_all_black(const uint8_t *buf, uint32_t w, uint32_t h, uint32_t pitch,
+                               uint16_t fmt) {
+    /* Sample 64 points across the frame; if any RGB/Y byte is non-zero, it has real pixels. */
+    const uint32_t step_y = h > 8 ? h / 8 : 1;
+    const uint32_t step_x = w > 8 ? w / 8 : 1;
+    for (uint32_t y = step_y / 2; y < h; y += step_y) {
+        const uint8_t *row = buf + (size_t)y * pitch;
+        for (uint32_t x = step_x / 2; x < w; x += step_x) {
+            if (fmt == 11) {
+                if (row[x] != 0) return 0;
+            } else if (fmt == 0 || fmt == 1) {
+                if (row[x * 4 + 0] || row[x * 4 + 1] || row[x * 4 + 2]) return 0;
+            } else {
+                if (row[x * 2] != 0) return 0;
+            }
+        }
+    }
+    return 1;
+}
+
 static ABI int32_t jpeg_enc_encode(JpegEncHandle *handle, const JpegEncEncodeParam *param,
                                    JpegEncOutputInfo *output_info) {
     if (!handle || handle->self != handle) return JPEG_INVALID_HANDLE;
@@ -445,30 +470,59 @@ static ABI int32_t jpeg_enc_encode(JpegEncHandle *handle, const JpegEncEncodePar
         return JPEG_INVALID_PARAM;
     }
 
-    const uint32_t w = param->image_width;
-    const uint32_t h = param->image_height;
-    const uint32_t pitch = param->image_pitch;
-    const int comp = (param->pixel_format == 11) ? 1 : 3;
-    uint8_t *packed = (uint8_t *)malloc((size_t)w * h * (size_t)comp);
-    if (!packed) return JPEG_DECODE_ERROR;
-
+    uint32_t w = param->image_width;
+    uint32_t h = param->image_height;
+    uint32_t pitch = param->image_pitch;
+    uint16_t fmt = param->pixel_format;
     const uint8_t *src_base = (const uint8_t *)param->image;
+    uint8_t *captured_rgba = NULL;
+
+    /* If guest CPU memory at param->image is all zeros (GPU-only VRAM render target not read back),
+     * grab the live presented Vulkan frame directly from libbbgpu.so! */
+    if (bbgpu_capture_frame_rgba && buffer_is_all_black(src_base, w, h, pitch, fmt)) {
+        const uint32_t cap_max = 1920u * 1080u * 4u;
+        captured_rgba = (uint8_t *)malloc(cap_max);
+        if (captured_rgba) {
+            uint32_t cw = 0, ch = 0, is_bgra = 0;
+            if (bbgpu_capture_frame_rgba(captured_rgba, cap_max, &cw, &ch, &is_bgra) &&
+                cw > 0 && ch > 0) {
+                src_base = captured_rgba;
+                w = cw;
+                h = ch;
+                pitch = cw * 4u;
+                fmt = is_bgra ? 1u : 0u;
+                printf("Runtime: sceJpegEncEncode captured live Vulkan frame %ux%u (%s)\n",
+                       w, h, is_bgra ? "BGRA" : "RGBA");
+            } else {
+                free(captured_rgba);
+                captured_rgba = NULL;
+            }
+        }
+    }
+
+    const int comp = (fmt == 11) ? 1 : 3;
+    uint8_t *packed = (uint8_t *)malloc((size_t)w * h * (size_t)comp);
+    if (!packed) {
+        free(captured_rgba);
+        return JPEG_DECODE_ERROR;
+    }
+
     for (uint32_t y = 0; y < h; ++y) {
         const uint8_t *srow = src_base + (size_t)y * pitch;
         uint8_t *drow = packed + (size_t)y * w * (size_t)comp;
-        if (param->pixel_format == 0) { /* R8G8B8A8 */
+        if (fmt == 0) { /* R8G8B8A8 */
             for (uint32_t x = 0; x < w; ++x) {
                 drow[x * 3 + 0] = srow[x * 4 + 0];
                 drow[x * 3 + 1] = srow[x * 4 + 1];
                 drow[x * 3 + 2] = srow[x * 4 + 2];
             }
-        } else if (param->pixel_format == 1) { /* B8G8R8A8 */
+        } else if (fmt == 1) { /* B8G8R8A8 */
             for (uint32_t x = 0; x < w; ++x) {
                 drow[x * 3 + 0] = srow[x * 4 + 2];
                 drow[x * 3 + 1] = srow[x * 4 + 1];
                 drow[x * 3 + 2] = srow[x * 4 + 0];
             }
-        } else if (param->pixel_format == 11) { /* Y8 */
+        } else if (fmt == 11) { /* Y8 */
             memcpy(drow, srow, w);
         } else { /* Y8U8Y8V8 (4:2:2) */
             for (uint32_t x = 0; x < w; ++x) {
@@ -482,6 +536,7 @@ static ABI int32_t jpeg_enc_encode(JpegEncHandle *handle, const JpegEncEncodePar
             }
         }
     }
+    free(captured_rgba);
 
     JpegMemSink sink = {(uint8_t *)param->jpeg, param->jpeg_size, 0, 0};
     const int quality = 92;
