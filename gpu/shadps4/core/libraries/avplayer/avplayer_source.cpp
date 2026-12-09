@@ -254,6 +254,10 @@ bool AvPlayerSource::Start() {
                       m_video_stream_index.value());
             return false;
         }
+        // Enable multi-threaded frame+slice H.264 decoding so 1080p 60fps MP4 videos don't stutter.
+        const int hw_threads = static_cast<int>(std::thread::hardware_concurrency());
+        m_video_codec_context->thread_count = std::clamp(hw_threads > 0 ? hw_threads / 2 : 4, 2, 4);
+        m_video_codec_context->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
         if (avcodec_open2(m_video_codec_context.get(), decoder, nullptr) < 0) {
             LOG_ERROR(Lib_AvPlayer, "Could not open avcodec for video stream {}.",
                       m_video_stream_index.value());
@@ -262,7 +266,8 @@ bool AvPlayerSource::Start() {
         const auto pitch = Common::AlignUp<u32>(m_video_codec_context->width, 64);
         const auto height = Common::AlignUp<u32>(m_video_codec_context->height, 16);
         const auto size = (pitch * height * 3) / 2;
-        for (u64 index = 0; index < m_max_num_video_framebuffers; ++index) {
+        const u64 ring_count = std::max<u64>(m_max_num_video_framebuffers, 4u);
+        for (u64 index = 0; index < ring_count; ++index) {
             m_video_buffers.Push(GuestBuffer(m_memory_replacement, 0x100, size, true));
         }
     }
@@ -663,8 +668,35 @@ static u64 FrameTimestampMillis(const AVFrame& frame, AVRational time_base) {
     return millis > 0 ? u64(millis) : 0;
 }
 
+static void CopyYUV420PToNV12Direct(u8* dst, u32 pitch, u32 aligned_height, const AVFrame& frame) {
+    const u32 w = static_cast<u32>(frame.width);
+    const u32 h = static_cast<u32>(frame.height);
+    const u8* src_y = frame.data[0];
+    const int stride_y = frame.linesize[0];
+    for (u32 y = 0; y < h; ++y) {
+        std::memcpy(dst + size_t(y) * pitch, src_y + size_t(y) * stride_y, w);
+    }
+    u8* dst_uv = dst + size_t(pitch) * aligned_height;
+    const u8* src_u = frame.data[1];
+    const u8* src_v = frame.data[2];
+    const int stride_u = frame.linesize[1];
+    const int stride_v = frame.linesize[2];
+    const u32 cw = w >> 1;
+    const u32 ch = h >> 1;
+    for (u32 y = 0; y < ch; ++y) {
+        u8* out = dst_uv + size_t(y) * pitch;
+        const u8* u_row = src_u + size_t(y) * stride_u;
+        const u8* v_row = src_v + size_t(y) * stride_v;
+        for (u32 x = 0; x < cw; ++x) {
+            out[x * 2] = u_row[x];
+            out[x * 2 + 1] = v_row[x];
+        }
+    }
+}
+
 Frame AvPlayerSource::PrepareVideoFrame(GuestBuffer buffer, const AVFrame& frame) {
-    ASSERT(frame.format == AV_PIX_FMT_NV12);
+    ASSERT(frame.format == AV_PIX_FMT_NV12 || frame.format == AV_PIX_FMT_YUV420P ||
+           frame.format == AV_PIX_FMT_YUVJ420P);
 
     auto p_buffer = buffer.GetBuffer();
     const auto width = Common::AlignUp<u32>(frame.width, 16);
@@ -674,7 +706,11 @@ Frame AvPlayerSource::PrepareVideoFrame(GuestBuffer buffer, const AVFrame& frame
     // pages, so the copy does not fault page by page; afterwards the GPU side rereads all of it.
     const auto written = u64(pitch) * height * 3 / 2;
     Core::Memory::Instance()->InvalidateMemory(reinterpret_cast<VAddr>(p_buffer), written);
-    Videodec::CopyNV12Data(p_buffer, buffer.Size(), frame);
+    if (frame.format == AV_PIX_FMT_YUV420P || frame.format == AV_PIX_FMT_YUVJ420P) {
+        CopyYUV420PToNV12Direct(p_buffer, pitch, height, frame);
+    } else {
+        Videodec::CopyNV12Data(p_buffer, buffer.Size(), frame);
+    }
 
     const auto stream_index = m_streams[m_video_stream_index.value()].ffmpeg_index;
     const auto stream = m_avformat_context->streams[stream_index];
@@ -767,7 +803,9 @@ void AvPlayerSource::VideoDecoderThread(std::stop_token stop) {
                     // Video buffers queue was cleared. This means that player was stopped.
                     break;
                 }
-                if (up_frame->format != AV_PIX_FMT_NV12) {
+                if (up_frame->format != AV_PIX_FMT_NV12 &&
+                    up_frame->format != AV_PIX_FMT_YUV420P &&
+                    up_frame->format != AV_PIX_FMT_YUVJ420P) {
                     const auto nv12_frame = ConvertVideoFrame(*up_frame);
                     if (nv12_frame == nullptr) {
                         m_state.OnError();

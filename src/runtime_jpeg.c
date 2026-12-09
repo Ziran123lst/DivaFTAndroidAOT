@@ -5,22 +5,29 @@
 #define _GNU_SOURCE
 #define STBI_ONLY_JPEG
 #define STB_IMAGE_IMPLEMENTATION
-/* stb_image carries unused parameters in some helpers; the Android NDK build uses
- * -Werror, so silence that diagnostic around the vendored header only. */
+#define STB_IMAGE_WRITE_IMPLEMENTATION
+/* stb_image / stb_image_write carry unused parameters in some helpers; the Android NDK build uses
+ * -Werror, so silence that diagnostic around the vendored headers only. */
 #if defined(__clang__)
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunused-parameter"
+#pragma clang diagnostic ignored "-Wmissing-field-initializers"
 #endif
 #include "../third_party/stb/stb_image.h"
+#include "../third_party/stb/stb_image_write.h"
 #if defined(__clang__)
 #pragma clang diagnostic pop
 #endif
 #include "runtime.h"
+#include <errno.h>
 #include <limits.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <time.h>
 
 #define JPEG_INVALID_ADDR ((int32_t)0x80650001)
 #define JPEG_INVALID_SIZE ((int32_t)0x80650002)
@@ -287,6 +294,259 @@ static ABI int32_t jpeg_decode_input_control(JpegHandle *handle, const JpegDecod
     return jpeg_decode(handle, param, image_info);
 }
 
+/* ============================================================================
+ * libSceJpegEnc + libSceContentExport HLE (PV Watch Mode Screenshot Export)
+ * ============================================================================ */
+#define JPEG_ENC_MIN_MEM 0x800u
+#define JPEG_ENC_MAGIC 0x4A454E43u
+
+typedef struct {
+    uint32_t size;
+    uint32_t attr;
+} JpegEncCreateParam;
+
+typedef struct JpegEncHandle {
+    struct JpegEncHandle *self;
+    uint32_t magic;
+    uint32_t reserved;
+} JpegEncHandle;
+
+typedef struct {
+    const void *image;
+    void *jpeg;
+    uint32_t image_size;
+    uint32_t jpeg_size;
+    uint32_t image_width;
+    uint32_t image_height;
+    uint32_t image_pitch;
+    uint16_t pixel_format;
+    uint16_t encode_mode;
+    uint16_t color_space;
+    uint8_t sampling_type;
+    uint8_t compression_ratio;
+    int32_t restart_interval;
+} JpegEncEncodeParam;
+
+typedef struct {
+    uint32_t size;
+    uint32_t height;
+} JpegEncOutputInfo;
+
+_Static_assert(sizeof(JpegEncCreateParam) == 0x8, "OrbisJpegEncCreateParam layout");
+_Static_assert(sizeof(JpegEncHandle) == 0x10, "OrbisJpegEncHandleInternal layout");
+_Static_assert(sizeof(JpegEncEncodeParam) == 0x30, "OrbisJpegEncEncodeParam layout");
+_Static_assert(sizeof(JpegEncOutputInfo) == 0x8, "OrbisJpegEncOutputInfo layout");
+
+typedef struct {
+    uint8_t *dst;
+    size_t cap;
+    size_t used;
+    int overflow;
+} JpegMemSink;
+
+static void jpeg_mem_write(void *context, void *data, int size) {
+    JpegMemSink *s = (JpegMemSink *)context;
+    if (!s || size <= 0) return;
+    size_t n = (size_t)size;
+    if (s->used + n > s->cap) {
+        s->overflow = 1;
+        return;
+    }
+    memcpy(s->dst + s->used, data, n);
+    s->used += n;
+}
+
+static pthread_mutex_t g_export_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint8_t *g_last_jpeg_buf = NULL;
+static size_t g_last_jpeg_size = 0;
+static int g_last_jpeg_exported = 1;
+static unsigned g_export_serial = 0;
+
+static void ensure_dir_recursive(const char *path) {
+    char tmp[1024];
+    snprintf(tmp, sizeof(tmp), "%s", path);
+    for (char *p = tmp + 1; *p; ++p) {
+        if (*p == '/') {
+            *p = 0;
+            mkdir(tmp, 0755);
+            *p = '/';
+        }
+    }
+    mkdir(tmp, 0755);
+}
+
+static int save_screenshot_jpeg_locked(const void *data, size_t size) {
+    if (!data || size < 4) return -1;
+    const char *dirs[2];
+    char fallback_dir[1024];
+    snprintf(fallback_dir, sizeof(fallback_dir), "%s/screenshots", runtime_file_user_dir());
+    dirs[0] = "/storage/emulated/0/Pictures/DIVA";
+    dirs[1] = fallback_dir;
+
+    time_t now = time(NULL);
+    struct tm tm_now;
+    localtime_r(&now, &tm_now);
+    unsigned seq = ++g_export_serial;
+
+    for (int i = 0; i < 2; ++i) {
+        ensure_dir_recursive(dirs[i]);
+        char out_path[1200];
+        snprintf(out_path, sizeof(out_path),
+                 "%s/DIVA_%04d%02d%02d_%02d%02d%02d_%03u.jpg",
+                 dirs[i],
+                 tm_now.tm_year + 1900, tm_now.tm_mon + 1, tm_now.tm_mday,
+                 tm_now.tm_hour, tm_now.tm_min, tm_now.tm_sec, seq % 1000u);
+        FILE *f = fopen(out_path, "wb");
+        if (!f) continue;
+        size_t w = fwrite(data, 1, size, f);
+        int ok = (w == size && fclose(f) == 0);
+        if (ok) {
+            printf("Runtime: Screenshot auto-exported -> %s (%zu bytes)\n", out_path, size);
+            return 0;
+        }
+        fclose(f);
+    }
+    fprintf(stderr, "Runtime: Screenshot auto-export failed (errno=%d)\n", errno);
+    return -1;
+}
+
+static ABI int32_t jpeg_enc_query_memory_size(const JpegEncCreateParam *param) {
+    if (!param) return JPEG_INVALID_ADDR;
+    if (param->size != sizeof(*param)) return JPEG_INVALID_SIZE;
+    return (int32_t)JPEG_ENC_MIN_MEM;
+}
+
+static ABI int32_t jpeg_enc_create(const JpegEncCreateParam *param, void *memory,
+                                   uint32_t memory_size, JpegEncHandle **handle) {
+    if (!param || !memory || !handle) return JPEG_INVALID_ADDR;
+    if (param->size != sizeof(*param) || memory_size < JPEG_ENC_MIN_MEM) return JPEG_INVALID_SIZE;
+    uintptr_t aligned = ((uintptr_t)memory + 0x1Fu) & ~(uintptr_t)0x1Fu;
+    JpegEncHandle *h = (JpegEncHandle *)aligned;
+    h->self = h;
+    h->magic = JPEG_ENC_MAGIC;
+    h->reserved = 0;
+    *handle = h;
+    return JPEG_OK;
+}
+
+static ABI int32_t jpeg_enc_delete(JpegEncHandle *handle) {
+    if (!handle || handle->self != handle) return JPEG_INVALID_HANDLE;
+    handle->self = NULL;
+    handle->magic = 0;
+    return JPEG_OK;
+}
+
+static ABI int32_t jpeg_enc_encode(JpegEncHandle *handle, const JpegEncEncodeParam *param,
+                                   JpegEncOutputInfo *output_info) {
+    if (!handle || handle->self != handle) return JPEG_INVALID_HANDLE;
+    if (!param || !param->image || !param->jpeg) return JPEG_INVALID_ADDR;
+    if (!param->image_width || !param->image_height || !param->image_size || !param->jpeg_size ||
+        !param->image_pitch) {
+        return JPEG_INVALID_PARAM;
+    }
+
+    const uint32_t w = param->image_width;
+    const uint32_t h = param->image_height;
+    const uint32_t pitch = param->image_pitch;
+    const int comp = (param->pixel_format == 11) ? 1 : 3;
+    uint8_t *packed = (uint8_t *)malloc((size_t)w * h * (size_t)comp);
+    if (!packed) return JPEG_DECODE_ERROR;
+
+    const uint8_t *src_base = (const uint8_t *)param->image;
+    for (uint32_t y = 0; y < h; ++y) {
+        const uint8_t *srow = src_base + (size_t)y * pitch;
+        uint8_t *drow = packed + (size_t)y * w * (size_t)comp;
+        if (param->pixel_format == 0) { /* R8G8B8A8 */
+            for (uint32_t x = 0; x < w; ++x) {
+                drow[x * 3 + 0] = srow[x * 4 + 0];
+                drow[x * 3 + 1] = srow[x * 4 + 1];
+                drow[x * 3 + 2] = srow[x * 4 + 2];
+            }
+        } else if (param->pixel_format == 1) { /* B8G8R8A8 */
+            for (uint32_t x = 0; x < w; ++x) {
+                drow[x * 3 + 0] = srow[x * 4 + 2];
+                drow[x * 3 + 1] = srow[x * 4 + 1];
+                drow[x * 3 + 2] = srow[x * 4 + 0];
+            }
+        } else if (param->pixel_format == 11) { /* Y8 */
+            memcpy(drow, srow, w);
+        } else { /* Y8U8Y8V8 (4:2:2) */
+            for (uint32_t x = 0; x < w; ++x) {
+                const size_t base = (size_t)(x & ~1u) * 2;
+                const int yy = srow[base + ((x & 1u) ? 2 : 0)];
+                const int uu = (int)srow[base + 1] - 128;
+                const int vv = (int)srow[base + 3] - 128;
+                drow[x * 3 + 0] = clamp_byte(yy + ((359 * vv) >> 8));
+                drow[x * 3 + 1] = clamp_byte(yy - ((88 * uu + 183 * vv) >> 8));
+                drow[x * 3 + 2] = clamp_byte(yy + ((454 * uu) >> 8));
+            }
+        }
+    }
+
+    JpegMemSink sink = {(uint8_t *)param->jpeg, param->jpeg_size, 0, 0};
+    const int quality = 92;
+    int ok = stbi_write_jpg_to_func(jpeg_mem_write, &sink, (int)w, (int)h, comp, packed, quality);
+    free(packed);
+    if (!ok || sink.overflow || sink.used == 0) {
+        return JPEG_DECODE_ERROR;
+    }
+
+    if (output_info) {
+        output_info->size = (uint32_t)sink.used;
+        output_info->height = h;
+    }
+
+    /* Cache encoded JPEG for sceContentExportFromData / sceContentExportFinish auto-export. */
+    pthread_mutex_lock(&g_export_lock);
+    uint8_t *copy = (uint8_t *)malloc(sink.used);
+    if (copy) {
+        memcpy(copy, param->jpeg, sink.used);
+        free(g_last_jpeg_buf);
+        g_last_jpeg_buf = copy;
+        g_last_jpeg_size = sink.used;
+        g_last_jpeg_exported = 0;
+    }
+    pthread_mutex_unlock(&g_export_lock);
+
+    printf("Runtime: sceJpegEncEncode %ux%u fmt=%u -> %zu bytes\n", w, h, param->pixel_format, sink.used);
+    return JPEG_OK;
+}
+
+static ABI int32_t content_export_init(const void *param) { (void)param; return 0; }
+static ABI int32_t content_export_term(void) { return 0; }
+static ABI int32_t content_export_start(const void *param) { (void)param; return 0; }
+
+static ABI int32_t content_export_from_data(const void *param, const void *data, size_t data_size) {
+    (void)param;
+    pthread_mutex_lock(&g_export_lock);
+    if (data && data_size >= 4) {
+        const uint8_t *b = (const uint8_t *)data;
+        if (b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF) {
+            save_screenshot_jpeg_locked(data, data_size);
+            g_last_jpeg_exported = 1;
+            pthread_mutex_unlock(&g_export_lock);
+            return 0;
+        }
+    }
+    if (g_last_jpeg_buf && g_last_jpeg_size > 0 && !g_last_jpeg_exported) {
+        save_screenshot_jpeg_locked(g_last_jpeg_buf, g_last_jpeg_size);
+        g_last_jpeg_exported = 1;
+    }
+    pthread_mutex_unlock(&g_export_lock);
+    return 0;
+}
+
+static ABI int32_t content_export_finish(const void *param) {
+    (void)param;
+    pthread_mutex_lock(&g_export_lock);
+    if (g_last_jpeg_buf && g_last_jpeg_size > 0 && !g_last_jpeg_exported) {
+        save_screenshot_jpeg_locked(g_last_jpeg_buf, g_last_jpeg_size);
+        g_last_jpeg_exported = 1;
+    }
+    pthread_mutex_unlock(&g_export_lock);
+    return 0;
+}
+
 uintptr_t runtime_jpeg_resolve(const char *name) {
     static const RuntimeExport exports[] = {
         {"sceJpegDecQueryMemorySize", jpeg_query_memory_size},
@@ -295,6 +555,16 @@ uintptr_t runtime_jpeg_resolve(const char *name) {
         {"sceJpegDecParseHeader", jpeg_parse_header},
         {"sceJpegDecDecode", jpeg_decode},
         {"sceJpegDecDecodeWithInputControl", jpeg_decode_input_control},
+        {"sceJpegEncQueryMemorySize", jpeg_enc_query_memory_size},
+        {"sceJpegEncCreate", jpeg_enc_create},
+        {"sceJpegEncDelete", jpeg_enc_delete},
+        {"sceJpegEncEncode", jpeg_enc_encode},
+        {"sceContentExportInit", content_export_init},
+        {"sceContentExportInit2", content_export_init},
+        {"sceContentExportTerm", content_export_term},
+        {"sceContentExportStart", content_export_start},
+        {"sceContentExportFromData", content_export_from_data},
+        {"sceContentExportFinish", content_export_finish},
     };
     return RUNTIME_LOOKUP(exports, name);
 }
