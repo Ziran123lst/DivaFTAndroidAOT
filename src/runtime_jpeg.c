@@ -3,7 +3,6 @@
  * so the Android runtime has no additional shared-library dependency.
  */
 #define _GNU_SOURCE
-#define STBI_ONLY_JPEG
 #define STB_IMAGE_IMPLEMENTATION
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 /* stb_image / stb_image_write carry unused parameters in some helpers; the Android NDK build uses
@@ -19,6 +18,8 @@
 #pragma clang diagnostic pop
 #endif
 #include "runtime.h"
+#include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <limits.h>
 #include <pthread.h>
@@ -375,13 +376,41 @@ static void ensure_dir_recursive(const char *path) {
     mkdir(tmp, 0755);
 }
 
+static void resolve_screenshot_dir(char *out, size_t outsz) {
+    const char *env = getenv("BB_SCREENSHOT_DIR");
+    if (env && env[0]) {
+        snprintf(out, outsz, "%s", env);
+        return;
+    }
+    /* Allow user-configured custom screenshot folder via bbport.ini: screenshot_dir=/path/to/dir */
+    FILE *ini = fopen("bbport.ini", "r");
+    if (ini) {
+        char line[1024];
+        while (fgets(line, sizeof(line), ini)) {
+            if (!strncmp(line, "screenshot_dir=", 15)) {
+                char *val = line + 15;
+                val[strcspn(val, "\r\n")] = 0;
+                while (*val == ' ' || *val == '\t') ++val;
+                if (*val) {
+                    snprintf(out, outsz, "%s", val);
+                    fclose(ini);
+                    return;
+                }
+            }
+        }
+        fclose(ini);
+    }
+    snprintf(out, outsz, "/storage/emulated/0/Pictures/DIVA");
+}
+
+static uint64_t g_content_update_id = 1;
+
 static int save_screenshot_jpeg_locked(const void *data, size_t size) {
     if (!data || size < 4) return -1;
-    const char *dirs[2];
-    char fallback_dir[1024];
+    char primary_dir[1024], fallback_dir[1024];
+    resolve_screenshot_dir(primary_dir, sizeof(primary_dir));
     snprintf(fallback_dir, sizeof(fallback_dir), "%s/screenshots", runtime_file_user_dir());
-    dirs[0] = "/storage/emulated/0/Pictures/DIVA";
-    dirs[1] = fallback_dir;
+    const char *dirs[2] = {primary_dir, fallback_dir};
 
     time_t now = time(NULL);
     struct tm tm_now;
@@ -401,6 +430,7 @@ static int save_screenshot_jpeg_locked(const void *data, size_t size) {
         size_t w = fwrite(data, 1, size, f);
         int ok = (w == size && fclose(f) == 0);
         if (ok) {
+            ++g_content_update_id;
             printf("Runtime: Screenshot auto-exported -> %s (%zu bytes)\n", out_path, size);
             return 0;
         }
@@ -602,6 +632,149 @@ static ABI int32_t content_export_finish(const void *param) {
     return 0;
 }
 
+/* ============================================================================
+ * libSceContentSearch HLE (Custom Screenshot Folder -> PV / Rhythm Loading Screen)
+ * ============================================================================ */
+#define CS_INFO_STRIDE 2400u
+#define CS_PATH_OFFSET 24u
+
+typedef struct {
+    char name[256];
+    time_t mtime;
+} CsEntry;
+
+static int is_supported_image_name(const char *name) {
+    if (!name || name[0] == '.') return 0;
+    const char *dot = strrchr(name, '.');
+    if (!dot) return 0;
+    char ext[16] = {0};
+    for (size_t i = 0; dot[i] && i + 1 < sizeof(ext); ++i) {
+        ext[i] = (char)tolower((unsigned char)dot[i]);
+    }
+    return !strcmp(ext, ".jpg") || !strcmp(ext, ".jpeg") || !strcmp(ext, ".png");
+}
+
+static int cs_cmp_newest(const void *a, const void *b) {
+    const CsEntry *x = (const CsEntry *)a;
+    const CsEntry *y = (const CsEntry *)b;
+    if (x->mtime != y->mtime) return (y->mtime > x->mtime) - (y->mtime < x->mtime);
+    return strcmp(x->name, y->name);
+}
+
+static size_t scan_screenshot_entries(char *mounted_dir, size_t dirsz, CsEntry **out_entries,
+                                      uint64_t *out_sig) {
+    resolve_screenshot_dir(mounted_dir, dirsz);
+    ensure_dir_recursive(mounted_dir);
+    runtime_file_mount("/screenshots", mounted_dir);
+
+    DIR *d = opendir(mounted_dir);
+    if (!d) {
+        if (out_entries) *out_entries = NULL;
+        if (out_sig) *out_sig = 0;
+        return 0;
+    }
+    CsEntry *list = NULL;
+    size_t count = 0, cap = 0;
+    uint64_t sig = 1469598103934665603ULL;
+    for (struct dirent *e; (e = readdir(d));) {
+        if (!is_supported_image_name(e->d_name)) continue;
+        char full[1400];
+        snprintf(full, sizeof(full), "%s/%s", mounted_dir, e->d_name);
+        struct stat st;
+        if (stat(full, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 16) continue;
+        sig ^= (uint64_t)st.st_mtime ^ ((uint64_t)st.st_size << 16);
+        sig *= 1099511628211ULL;
+        if (out_entries) {
+            if (count == cap) {
+                cap = cap ? cap * 2 : 32;
+                CsEntry *nl = (CsEntry *)realloc(list, cap * sizeof(*list));
+                if (!nl) break;
+                list = nl;
+            }
+            snprintf(list[count].name, sizeof(list[count].name), "%s", e->d_name);
+            list[count].mtime = st.st_mtime;
+        }
+        ++count;
+    }
+    closedir(d);
+    if (out_entries) {
+        if (count > 1) qsort(list, count, sizeof(*list), cs_cmp_newest);
+        *out_entries = list;
+    }
+    if (out_sig) *out_sig = sig ^ (uint64_t)count;
+    return count;
+}
+
+static ABI int32_t content_search_init(const void *param) {
+    (void)param;
+    char dir[1024];
+    resolve_screenshot_dir(dir, sizeof(dir));
+    ensure_dir_recursive(dir);
+    runtime_file_mount("/screenshots", dir);
+    printf("Runtime: ContentSearch init -> /screenshots mounted at '%s'\n", dir);
+    return 0;
+}
+
+static ABI int32_t content_search_term(void) { return 0; }
+
+static ABI int32_t content_search_get_my_app_index(int32_t *out_idx) {
+    if (out_idx) *out_idx = 1;
+    return 0;
+}
+
+static ABI int32_t content_search_get_last_update_id(uint64_t *out_id) {
+    static uint64_t last_sig = 0;
+    char dir[1024];
+    uint64_t sig = 0;
+    size_t n = scan_screenshot_entries(dir, sizeof(dir), NULL, &sig);
+    pthread_mutex_lock(&g_export_lock);
+    if (n > 0 && sig != last_sig) {
+        last_sig = sig;
+        ++g_content_update_id;
+    }
+    if (out_id) *out_id = (n > 0) ? g_content_update_id : 0;
+    pthread_mutex_unlock(&g_export_lock);
+    return 0;
+}
+
+static ABI int32_t content_search_get_num(const void *ctx, uint32_t type, uint64_t *num_out,
+                                          const void *opt) {
+    (void)ctx; (void)opt;
+    char dir[1024];
+    size_t n = (type == 1) ? scan_screenshot_entries(dir, sizeof(dir), NULL, NULL) : 0;
+    if (num_out) *num_out = (uint64_t)n;
+    printf("Runtime: ContentSearch GetNumOfContent type=%u -> %zu ('%s')\n", type, n, dir);
+    return 0;
+}
+
+static ABI int32_t content_search_search(const void *ctx, uint32_t type, const void *sort,
+                                         uint32_t order, uint32_t offset, uint32_t limit,
+                                         uint64_t *found_out, void *out_array, const void *opt) {
+    (void)ctx; (void)sort; (void)order; (void)opt;
+    if (found_out) *found_out = 0;
+    if (type != 1 || !out_array || limit == 0) return 0;
+    char dir[1024];
+    CsEntry *entries = NULL;
+    size_t total = scan_screenshot_entries(dir, sizeof(dir), &entries, NULL);
+    uint64_t returned = 0;
+    if (offset < total) {
+        size_t avail = total - offset;
+        size_t take = avail < limit ? avail : limit;
+        for (size_t i = 0; i < take; ++i) {
+            uint8_t *slot = (uint8_t *)out_array + i * CS_INFO_STRIDE;
+            memset(slot, 0, CS_INFO_STRIDE);
+            snprintf((char *)(slot + CS_PATH_OFFSET), 1024, "/screenshots/%s",
+                     entries[offset + i].name);
+        }
+        returned = (uint64_t)take;
+    }
+    free(entries);
+    if (found_out) *found_out = returned;
+    printf("Runtime: ContentSearch SearchContent offset=%u limit=%u -> %llu/%zu\n",
+           offset, limit, (unsigned long long)returned, total);
+    return 0;
+}
+
 uintptr_t runtime_jpeg_resolve(const char *name) {
     static const RuntimeExport exports[] = {
         {"sceJpegDecQueryMemorySize", jpeg_query_memory_size},
@@ -620,6 +793,12 @@ uintptr_t runtime_jpeg_resolve(const char *name) {
         {"sceContentExportStart", content_export_start},
         {"sceContentExportFromData", content_export_from_data},
         {"sceContentExportFinish", content_export_finish},
+        {"sceContentSearchInit", content_search_init},
+        {"sceContentSearchTerm", content_search_term},
+        {"sceContentSearchGetMyApplicationIndex", content_search_get_my_app_index},
+        {"sceContentSearchGetContentLastUpdateId", content_search_get_last_update_id},
+        {"sceContentSearchGetNumOfContent", content_search_get_num},
+        {"sceContentSearchSearchContent", content_search_search},
     };
     return RUNTIME_LOOKUP(exports, name);
 }

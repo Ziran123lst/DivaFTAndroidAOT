@@ -6,16 +6,17 @@
 
 [![Android](https://img.shields.io/badge/Android-9%2B-3ddc84?logo=android&logoColor=white)](https://www.android.com/)
 [![Arch](https://img.shields.io/badge/Arch-ARM64-8b1e1e)](https://en.wikipedia.org/wiki/AArch64)
-[![Release](https://img.shields.io/badge/Release-v16.0--PerfCache-0969da)](https://github.com/Ziran123lst/DivaFTAndroidAOT/releases)
+[![Release](https://img.shields.io/badge/Release-v19.0--CustomLoadScreen--FullO3-0969da)](https://github.com/Ziran123lst/DivaFTAndroidAOT/releases)
 [![License](https://img.shields.io/badge/license-GPL--2.0--or--later-blue)](LICENSE)
 
 </div>
 
 > **这是什么**：本项目是**原生 AOT 移植，而非传统模拟器**。游戏主体 x86-64 代码经静态重编译为 ARM64 原生指令（`libbbaot.so`），GPU 命令与 GCN 着色器由 shadPS4 Vulkan 后端直接翻译执行，音频由原生移植的 `libSceNgs2` DSP + 128-filter HE-VAG 解码器输出。**需要用户自备正版游戏文件**。
 >
-> **当前实测状态（v16.0，骁龙 / Adreno Turnip）**：
-> - **3D 性能与画质**：100% 原生 2048×2048 阴影分辨率下，720p *Weekender Girl* 3D PV **满帧 60.0 FPS**（`median 16.66 ms`，`stddev 1.07 ms`），画面干净无黑块。
-> - **编译与卡顿优化**：持久化 Turnip `VkPipelineCache`（`driver.vkcache`）并修复预热顺序，146 条管线预热耗时从 **`2536 ms` 降至 `86 ms`（29.5× 提速）**；解锁 4 线程后台异步管线编译，消除切歌/新场景同步编译卡顿。
+> **当前实测状态（v19.0，骁龙 / Adreno Turnip，全程 100% 原生 ARM64 零翻译）**：
+> - **3D 性能与画质**：全栈 `-O3 -march=armv8.1-a` 原生编译 + 100% 原生 2048×2048 阴影分辨率，720p *Weekender Girl* 3D PV **满帧 60.0 FPS**（`median 16.66 ms`），修复 Android zram 纹理驱逐抖动，画面干净无黑块。
+> - **极速编译缓存 & 视频解码**：持久化 Turnip `VkPipelineCache`（`driver.vkcache`），146 条管线预热耗时从 **`2536 ms` 降至 `25 ms`（100× 提速）**；解锁 4 线程后台异步管线编译；AvPlayer 4 线程 H.264 并行解码 + 单遍直写 NV12，视频播放流畅不卡顿。
+> - **PV 截图导出 & 自定义加载界面**：PV 鉴赏模式按三角形键自动抓取 1920×1080 真实 Vulkan 画面导出至 `/storage/emulated/0/Pictures/DIVA/`；完整实现 `libSceContentSearch`，支持通过 `bbport.ini` 配置 `screenshot_dir=<自定义文件夹>` 让 PV 与节奏游戏加载界面读取并展示自定义 JPG/PNG 图片。
 > - **音频与延迟**：完整 BGM + `.farc` 音效无爆音（128 组 4-tap 浮点 HE-VAG 滤波器 + VAG 硬件终止符处理），端到端音频延迟约 **21–32 ms**。
 > - **存档系统**：支持新建存档、重启读档、曲终自动存档与持久化写入，配套初音青色沉浸式悬浮存档 UI，彻底解决曲后存档 `+0x118465` 闪退。
 
@@ -53,7 +54,10 @@
 
 ## 快速开始
 
-1. **下载并安装最新 APK**：前往 [Releases](https://github.com/Ziran123lst/divaft-aot/releases) 或 [`releases/DIVA-Launcher-v15-SaveFix.apk`](releases/DIVA-Launcher-v15-SaveFix.apk) 下载安装（使用同一调试密钥签名，支持从 v10–v14 直接覆盖升级）。
+1. **下载并安装最新 APK**：前往 [Releases](https://github.com/Ziran123lst/DivaFTAndroidAOT/releases) 或 [`releases/DIVA-Launcher-v19-CustomLoadScreen-FullO3.apk`](releases/DIVA-Launcher-v19-CustomLoadScreen-FullO3.apk) 下载安装（使用同一调试密钥签名，支持直接覆盖升级）。
+2. **自定义加载界面截图文件夹（可选）**：
+   - 默认读取 `/storage/emulated/0/Pictures/DIVA/`（PV 鉴赏模式按三角形键导出的截图也会自动存入此目录）。
+   - 如需指定自己的图片文件夹，只需在数据目录下的 `bbport.ini` 中加入一行：`screenshot_dir=/storage/emulated/0/你的文件夹路径`，放入 `.jpg` / `.jpeg` / `.png` 即可在 PV 与节奏游戏加载界面中展示。
 2. **准备游戏文件**：将正版 PS4《初音未来 Project DIVA Future Tone DX》(CUSA08053) 解包目录放置到手机存储中（需包含 `eboot.bin`、`sce_module/`、`sce_sys/` 等）。
 3. **启动游戏**：在启动器中选择游戏目录与数据目录，推荐使用内置 **Turnip 驱动**。
 4. **问题反馈**：如遇异常，请附带数据目录下的 `diva-boot.log`、`bbpresent-diag.log` 与 `bbport.ini`。
@@ -66,7 +70,10 @@
 
 | 版本 | 核心里程碑 |
 |---|---|
-| **v16.0-PerfCache** | 还原 100% 原生 2048×2048 阴影分辨率；持久化 Turnip `VkPipelineCache`（`driver.vkcache`）并将创建提前至 `WarmUp()` 前，管线预热从 `2536 ms` 降至 `86 ms`（29.5× 提速）；解锁 4 线程后台异步管线编译。 |
+| **v19.0-CustomLoadScreen-FullO3** | 完整实现 `libSceContentSearch`（支持默认 `/storage/emulated/0/Pictures/DIVA/` 或 `bbport.ini` 的 `screenshot_dir=...` 自定义文件夹读取 JPG/PNG 用于加载界面）；`libbbcpu.so`、`libbbgpu.so`、`libbbprobe.so` 全栈 `-O3 -march=armv8.1-a` 原生编译，管线预热降至 `25 ms`。 |
+| **v18.0-NativeO3-ShotFix** | 修复 PV 截图纯黑（新增 `bbgpu_capture_frame_rgba` 实时抓取 Vulkan 呈现帧）；`libbbgpu.so` 升级全量 `-O3` 并修复 Android zram 纹理驱逐抖动。 |
+| **v17.0-VideoExport** | AvPlayer 启用 4 线程 H.264 解码 + 单遍直写 NV12 解决视频播放卡顿；实现 `libSceJpegEnc` + `libSceContentExport` PV 按三角形自动导出截图。 |
+| **v16.0-PerfCache** | 还原 100% 原生 2048×2048 阴影分辨率；持久化 Turnip `VkPipelineCache`（`driver.vkcache`）并将创建提前至 `WarmUp()` 前，管线预热从 `2536 ms` 降至 `86 ms`；解锁 4 线程后台异步管线编译。 |
 | **v15.0-SaveFix** | 修复读档永远为空、新建存档 `ERR_NOT_FOUND`、曲终自动存档 `+0x118465` AOT 缺失闪退，并重写沉浸式悬浮存档管理 UI；真机验证新建/读档/曲后自动存档全链路持久化。 |
 | **v14.0-AudioFix** | 实现完整 128 组 4-tap 浮点 HE-VAG 解码器与 VAG 终止符处理，彻底消除 `.farc` 爆音；重构音频 FIFO 与 `AudioTrack` 低延迟路径，延迟从 ~500 ms 降至 ~21–32 ms。 |
 | **v13.0-60FPS** | 修复 `flips_in_flight` 死锁与 `WaitDeferredSignals` 40.4% 停顿，启用 240 Hz 内部 vblank + 60 FPS 追帧，720p *Weekender Girl* 3D PV 达到 **60.0 FPS**。 |
