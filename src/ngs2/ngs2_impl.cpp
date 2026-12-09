@@ -598,6 +598,9 @@ s32 ApplyVoiceEvent(const HandleEntry& entry, u32 eventId) {
         if (isSampler) {
             runtime.sampler.playing = true;
             runtime.sampler.paused = false;
+            for (auto& port : runtime.ports) {
+                port.smoothedVolume = -1.0f;
+            }
         } else {
             runtime.mastering.playing = true;
         }
@@ -858,7 +861,7 @@ void RenderSystem(System& system, std::span<const OrbisNgs2RenderBufferInfo> buf
             voiceOutput.resize(static_cast<size_t>(grain) * channels);
             sampler.Render(voiceOutput, grain, system.info->sampleRate);
 
-            for (const auto& port : runtime.ports) {
+            for (auto& port : runtime.ports) {
                 if (!port.destHandle) {
                     continue;
                 }
@@ -876,7 +879,9 @@ void RenderSystem(System& system, std::span<const OrbisNgs2RenderBufferInfo> buf
                     static_cast<size_t>(port.matrixId) < runtime.matrices.size()) {
                     matrix = runtime.matrices[port.matrixId];
                 }
-                mastering.Mix(voiceOutput, channels, grain, port.volume, matrix);
+                mastering.Mix(voiceOutput, channels, grain, port.volume, matrix,
+                              port.smoothedVolume);
+                port.smoothedVolume = port.volume;
             }
         }
     }

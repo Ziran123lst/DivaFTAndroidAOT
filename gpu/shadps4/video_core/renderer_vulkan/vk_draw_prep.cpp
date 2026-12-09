@@ -89,10 +89,13 @@ u32 DefaultWorkerCount() {
     if (const char* env = std::getenv("BB_PREP_WORKERS")) {
         return static_cast<u32>(std::clamp(std::atoi(env), 0, 16));
     }
-    // Workers are SCHED_IDLE and claim whole buffers, so more of them only use more idle
-    // cores. On an 8-thread phone half is 4, which starved the queue once the game threads
-    // took the big cores: three quarters (phone 6, Steam Deck 6, 16-thread desktop 8).
-    return std::clamp<u32>(BbThreads::Available() * 3 / 4, 1, 8);
+    const u32 avail = BbThreads::Available();
+    // On 8-core mobile big.LITTLE SoCs, 3 workers avoid starving big-core L2/L3 cache and
+    // cut draw-prep contention with GpuComm + bb:DrawRec + game threads.
+    if (avail <= 8) {
+        return std::clamp<u32>(avail / 2 - 1, 1, 3);
+    }
+    return std::clamp<u32>(avail * 3 / 4, 1, 8);
 }
 
 /// Flattened user data of one submission: chunks never move, so the GPU thread can read a

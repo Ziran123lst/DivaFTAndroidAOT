@@ -1,23 +1,23 @@
 # 当前状态（Current Situation）
 
-> 更新时间：2026-12-09 · 当前最新稳定版本：**v19.0-CustomLoadScreen-FullO3**（[`releases/DIVA-Launcher-v19-CustomLoadScreen-FullO3.apk`](releases/DIVA-Launcher-v19-CustomLoadScreen-FullO3.apk)）
+> 更新时间：2026-12-09 · 当前最新稳定版本：**v20.0-PerfAudio**（[`releases/DIVA-Launcher-v20-PerfAudio.apk`](releases/DIVA-Launcher-v20-PerfAudio.apk)）
 
 ---
 
 ## 一句话现状
 
-**《初音未来 Project DIVA Future Tone DX》(CUSA08053) 已在 Android ARM64（骁龙 Adreno + Turnip）上实现全程 100% 原生执行（零 JIT / 零解释器）：全栈 `-O3 -march=armv8.1-a`、原生 2048×2048 阴影下 720p 3D PV 满帧 60.0 FPS、25 ms 极速驱动管线缓存预热、流畅 4 线程视频解码、低延迟无爆音音频（~21–32 ms）、完整存档读写与悬浮 UI、PV 截图自动导出及自定义加载界面截图文件夹。**
+**《初音未来 Project DIVA Future Tone DX》(CUSA08053) 已在 Android ARM64（骁龙 Adreno + Turnip）上实现全程 100% 原生执行（零 JIT / 零解释器）：全栈 `-O3 -march=armv8.1-a`、100% 原生 2048×2048 阴影下，1080p 原生 3D PV 达到 59.4–60.0 FPS（大核自动绑核 + 0 抢占掉帧 + GPU ticks 阻塞降至 0.2% + 240 Hz 无锁 Vblank）；25 ms 极速管线缓存预热、流畅 4 线程视频解码、平衡无爆音的 Slide/BGM 音频（矩阵修复 + 软削波限幅 + 8 KiB FIFO）、完整存档读写与悬浮 UI、PV 截图自动导出及自定义加载界面截图文件夹。**
 
 ---
 
-## 关键实测指标（v15.0）
+## 关键实测指标（v20.0）
 
 | 维度 | 实测结果 | 关键改动 |
 |---|---|---|
-| **3D 演出帧率（720p）** | **60.0 FPS**（`median 16.66 ms`，`stddev 0.72 ms`） | 修复 `BB_HONEST_LABELS=0` 360 帧死锁、消除 `WaitDeferredSignals` 40.4% 停顿、240 Hz 内部 vblank + 60 FPS 追帧 |
-| **3D 演出帧率（1080p GSR2）** | **~59.8 FPS** | GSR2 升采样 + 2048→1024 阴影缩放 |
-| **3D 渲染画质** | 正常，无黑块 / 花屏 | `fast_clear_cs` 增加 `!texture_cache.IsMeta(dst_addr)` 保护，避免误清 HTILE/CMASK |
-| **音频播放与音质** | BGM + `.farc` 音效完整、0 爆音、0 削波 | 移植 shadPS4 `libSceNgs2` + 128-filter 4-tap 浮点 HE-VAG 解码器 + VAG 硬件终止/循环标志处理 |
+| **3D 演出帧率（1080p 原生 + 原生阴影）** | **59.4–60.0 FPS**（`median 16.66 ms`，`p99 19.38–20.83 ms`） | 大核/超大核自动绑核（`GpuComm nice -8`、`DrawRec nice -6`）、关闭 DIVA 无需的 GPU Readbacks（`GPU ticks 31.4% → 0.2%`）、240 Hz 无锁 Vblank、DrawPrep 3 线程（命中率 `26% → 94.5%`） |
+| **突然掉帧 / 抢占卡顿** | **0 次抢占**（原 13 次抢占 / 83.7 ms 停顿） | `BbThreads::PinPerformanceCores` 自动剔除小核并在 Android cpuset 重置时保活绑核 |
+| **3D 渲染画质** | 100% 原生 2048×2048 阴影，无黑块 / 花屏 | `fast_clear_cs` `!IsMeta` 保护 + 原生阴影分辨率完全保留 |
+| **Slide 音效 & 音乐爆音** | 音量平衡、0 削波、0 爆音 | 修复 `MasteringVoice::Mix` 矩阵尺寸不匹配丢弃衰减问题；单声道 -3 dB 等功率混音；64-sample 增益斜坡 + `-1.4 dBFS` 软削波限幅器；Android Audio FIFO `4 KiB → 8 KiB` |
 | **音频延迟** | **~21–32 ms**（从 ~500 ms 优化） | 4 KiB `O_NONBLOCK` 事件驱动 FIFO（`runtime_audio.c`）+ `AudioTrack` `PERFORMANCE_MODE_LOW_LATENCY`（`AudioBridge.java`） |
 | **新建 / 读取存档** | 正常持久化至 `/storage/emulated/0` | 修复 `save_get_result` `memset` 清空 `dirName`/`param` 指针；修复 `newItem` 返回空串规范；补齐 4 个 `libSceSaveData` 导出 |
 | **打完歌自动存档** | 正常写入 `sys.dat` / `pl.dat` 并返回选歌，无闪退 | 在 `libbbcpu.so` 中补齐 `+0x1182e0` 缺失的 3 个跳转表分支（`+0x118357`、`+0x118542`、`+0x118465`）；修复 `SaveDialogBridge` 弹窗类引用 |

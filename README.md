@@ -6,18 +6,18 @@
 
 [![Android](https://img.shields.io/badge/Android-9%2B-3ddc84?logo=android&logoColor=white)](https://www.android.com/)
 [![Arch](https://img.shields.io/badge/Arch-ARM64-8b1e1e)](https://en.wikipedia.org/wiki/AArch64)
-[![Release](https://img.shields.io/badge/Release-v19.0--CustomLoadScreen--FullO3-0969da)](https://github.com/Ziran123lst/DivaFTAndroidAOT/releases)
+[![Release](https://img.shields.io/badge/Release-v20.0--PerfAudio-0969da)](https://github.com/Ziran123lst/DivaFTAndroidAOT/releases)
 [![License](https://img.shields.io/badge/license-GPL--2.0--or--later-blue)](LICENSE)
 
 </div>
 
 > **这是什么**：本项目是**原生 AOT 移植，而非传统模拟器**。游戏主体 x86-64 代码经静态重编译为 ARM64 原生指令（`libbbaot.so`），GPU 命令与 GCN 着色器由 shadPS4 Vulkan 后端直接翻译执行，音频由原生移植的 `libSceNgs2` DSP + 128-filter HE-VAG 解码器输出。**需要用户自备正版游戏文件**。
 >
-> **当前实测状态（v19.0，骁龙 / Adreno Turnip，全程 100% 原生 ARM64 零翻译）**：
-> - **3D 性能与画质**：全栈 `-O3 -march=armv8.1-a` 原生编译 + 100% 原生 2048×2048 阴影分辨率，720p *Weekender Girl* 3D PV **满帧 60.0 FPS**（`median 16.66 ms`），修复 Android zram 纹理驱逐抖动，画面干净无黑块。
-> - **极速编译缓存 & 视频解码**：持久化 Turnip `VkPipelineCache`（`driver.vkcache`），146 条管线预热耗时从 **`2536 ms` 降至 `25 ms`（100× 提速）**；解锁 4 线程后台异步管线编译；AvPlayer 4 线程 H.264 并行解码 + 单遍直写 NV12，视频播放流畅不卡顿。
-> - **PV 截图导出 & 自定义加载界面**：PV 鉴赏模式按三角形键自动抓取 1920×1080 真实 Vulkan 画面导出至 `/storage/emulated/0/Pictures/DIVA/`；完整实现 `libSceContentSearch`，支持通过 `bbport.ini` 配置 `screenshot_dir=<自定义文件夹>` 让 PV 与节奏游戏加载界面读取并展示自定义 JPG/PNG 图片。
-> - **音频与延迟**：完整 BGM + `.farc` 音效无爆音（128 组 4-tap 浮点 HE-VAG 滤波器 + VAG 硬件终止符处理），端到端音频延迟约 **21–32 ms**。
+> **当前实测状态（v20.0，骁龙 / Adreno Turnip，全程 100% 原生 ARM64 零翻译，100% 原生 2048×2048 阴影）**：
+> - **3D 性能与稳定性大幅飞跃**：GPU 命令线程（`nice -8`）与 DrawRec 录制线程（`nice -6`）自动绑定大核/超大核（消除 13 次/帧抢占导致的 70–84 ms 突然掉帧）；DIVA 默认关闭无需的 GPU Readbacks（`GPU ticks` 阻塞从 **`31.4%` 骤降至 `0.2%`**）；自动将 APK 传入的 60 Hz Vblank 升级为 **240 Hz 无锁 Vblank**（杜绝 17 ms 帧掉成 30 FPS）；DrawPrep 后台线程优化为 3 线程（命中率 **26% → 94.5%**）。**原生 1080p + 100% 原生 2048×2048 阴影**下 *Weekender Girl* 3D PV 从 `56.3 FPS` 提升至 **`59.4–60.0 FPS`**（`median 16.66 ms`，`p99 19.38–20.83 ms`）。
+> - **节奏游戏 Slide 音效平衡 & 零爆音**：修复 `MasteringVoice::Mix` 矩阵尺寸不匹配时丢弃衰减矩阵导致 Slide 音效暴响的问题；单声道音效采用 -3 dB 等功率混音；加入 64-sample 增益平滑斜坡与软削波限幅器（`-1.4 dBFS`）；Android Audio FIFO 缓冲由 4 KiB 升级至 8 KiB（~42 ms）彻底消除音乐偶发小爆音。
+> - **极速编译缓存 & 视频解码**：持久化 Turnip `VkPipelineCache`（`driver.vkcache`），146 条管线预热耗时 **`25 ms`**；4 线程后台异步管线编译；AvPlayer 4 线程 H.264 并行解码 + 单遍直写 NV12。
+> - **PV 截图导出 & 自定义加载界面**：PV 鉴赏模式按三角形键自动抓取 1920×1080 真实 Vulkan 画面导出至 `/storage/emulated/0/Pictures/DIVA/`；完整实现 `libSceContentSearch`，支持通过 `bbport.ini` 配置 `screenshot_dir=<自定义文件夹>` 让加载界面读取自定义 JPG/PNG 图片。
 > - **存档系统**：支持新建存档、重启读档、曲终自动存档与持久化写入，配套初音青色沉浸式悬浮存档 UI，彻底解决曲后存档 `+0x118465` 闪退。
 
 ---
@@ -54,7 +54,7 @@
 
 ## 快速开始
 
-1. **下载并安装最新 APK**：前往 [Releases](https://github.com/Ziran123lst/DivaFTAndroidAOT/releases) 或 [`releases/DIVA-Launcher-v19-CustomLoadScreen-FullO3.apk`](releases/DIVA-Launcher-v19-CustomLoadScreen-FullO3.apk) 下载安装（使用同一调试密钥签名，支持直接覆盖升级）。
+1. **下载并安装最新 APK**：前往 [Releases](https://github.com/Ziran123lst/DivaFTAndroidAOT/releases) 或 [`releases/DIVA-Launcher-v20-PerfAudio.apk`](releases/DIVA-Launcher-v20-PerfAudio.apk) 下载安装（使用同一调试密钥签名，支持直接覆盖升级）。
 2. **自定义加载界面截图文件夹（可选）**：
    - 默认读取 `/storage/emulated/0/Pictures/DIVA/`（PV 鉴赏模式按三角形键导出的截图也会自动存入此目录）。
    - 如需指定自己的图片文件夹，只需在数据目录下的 `bbport.ini` 中加入一行：`screenshot_dir=/storage/emulated/0/你的文件夹路径`，放入 `.jpg` / `.jpeg` / `.png` 即可在 PV 与节奏游戏加载界面中展示。
@@ -66,10 +66,11 @@
 
 ---
 
-## 版本演进（v11 – v15）
+## 版本演进（v11 – v20）
 
 | 版本 | 核心里程碑 |
 |---|---|
+| **v20.0-PerfAudio** | GPU 命令线程（`nice -8`）与 DrawRec 录制线程（`nice -6`）自动绑定骁龙大核/超大核消除 70–84 ms 突然掉帧；关闭 DIVA 无需的 GPU Readbacks（`GPU ticks` 阻塞 `31.4% → 0.2%`）；APK 默认 60 Hz Vblank 自动升级为 240 Hz 无锁呈现；DrawPrep 调整为 3 线程（命中率 `26% → 94.5%`）；原生 1080p + 原生 2048×2048 阴影下 *Weekender Girl* 达到 **59.4–60.0 FPS**。修复 NGS2 矩阵丢弃与单声道增益导致 Slide 音效过大问题，新增增益平滑斜坡、软削波限幅器与 8 KiB Audio FIFO 消除音乐小爆音。 |
 | **v19.0-CustomLoadScreen-FullO3** | 完整实现 `libSceContentSearch`（支持默认 `/storage/emulated/0/Pictures/DIVA/` 或 `bbport.ini` 的 `screenshot_dir=...` 自定义文件夹读取 JPG/PNG 用于加载界面）；`libbbcpu.so`、`libbbgpu.so`、`libbbprobe.so` 全栈 `-O3 -march=armv8.1-a` 原生编译，管线预热降至 `25 ms`。 |
 | **v18.0-NativeO3-ShotFix** | 修复 PV 截图纯黑（新增 `bbgpu_capture_frame_rgba` 实时抓取 Vulkan 呈现帧）；`libbbgpu.so` 升级全量 `-O3` 并修复 Android zram 纹理驱逐抖动。 |
 | **v17.0-VideoExport** | AvPlayer 启用 4 线程 H.264 解码 + 单遍直写 NV12 解决视频播放卡顿；实现 `libSceJpegEnc` + `libSceContentExport` PV 按三角形自动导出截图。 |

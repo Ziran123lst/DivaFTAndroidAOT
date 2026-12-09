@@ -20,6 +20,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <errno.h>
+#include <math.h>
 #ifndef BB_NO_SDL
 #include <SDL3/SDL.h>
 #endif
@@ -100,7 +101,7 @@ static int sink_queued(Port *p) { return SDL_GetAudioStreamQueued(p->stream); }
 static void sink_put(Port *p, const void *data, int bytes) { SDL_PutAudioStreamData(p->stream,data,bytes); }
 #else
 #define MIX_FRAMES 512
-#define FIFO_TARGET_BYTES 4096
+#define FIFO_TARGET_BYTES 8192
 static int fifo_fd=-1;
 static pthread_mutex_t fifo_write_lock=PTHREAD_MUTEX_INITIALIZER;
 static int audio_backend(void) {
@@ -210,7 +211,17 @@ static void fifo_mix_pump(int32_t trigger_handle) {
             pthread_mutex_unlock(&p->ring_lock);
         }
         pthread_mutex_unlock(&table_lock);
-        for (int i=0;i<chunk*2;++i) out[i]=(int16_t)(acc[i]>32767 ? 32767 : acc[i]<-32768 ? -32768 : acc[i]);
+        for (int i=0;i<chunk*2;++i) {
+            float s=(float)acc[i];
+            float a=s<0.0f ? -s : s;
+            if (a>27852.8f) {
+                /* Soft-knee limiter above -1.4 dBFS so overlapping BGM + SFX never hard-clip into pops. */
+                float k=27852.8f + 4751.36f*tanhf((a-27852.8f)/4751.36f);
+                s=s<0.0f ? -k : k;
+            }
+            int v=(int)lrintf(s);
+            out[i]=(int16_t)(v>32767 ? 32767 : v<-32768 ? -32768 : v);
+        }
         fifo_write_bounded(out,(size_t)chunk*4);
     }
 }
@@ -230,7 +241,7 @@ static void sink_put(Port *p, const void *data, int bytes) {
     if (bytes<=0) return;
     pthread_mutex_lock(&p->ring_lock);
     const size_t period_bytes=(size_t)p->frames*(size_t)p->channels*(size_t)p->sample_bytes;
-    const size_t max_keep=period_bytes*2;
+    const size_t max_keep=period_bytes*4;
     if ((size_t)bytes<=p->ring_cap) {
         if (p->ring_len+(size_t)bytes>max_keep) {
             size_t drop=(p->ring_len+(size_t)bytes)-max_keep;

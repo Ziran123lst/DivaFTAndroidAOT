@@ -87,6 +87,56 @@ inline void PinFromEnv(const char* env, const char* what) {
     }
 }
 
+/// Auto-pin critical GPU/recording threads onto performance (big + prime) cores on Android
+/// big.LITTLE SoCs when `env` is unset, and boost scheduling priority (`nice_val` < 0) so
+/// background threads and little-core migration cannot cause 60–100 ms preemption stalls.
+inline void PinPerformanceCores(const char* env, const char* what, int nice_val = -8) {
+    if (nice_val != 0) {
+        setpriority(PRIO_PROCESS, static_cast<id_t>(gettid()), nice_val);
+    }
+    if (const char* list = std::getenv(env); list && *list) {
+        PinFromEnv(env, what);
+        return;
+    }
+    const unsigned avail = Available();
+    if (avail < 6) {
+        return;
+    }
+    long freqs[64]{};
+    long min_f = 0, max_f = 0;
+    unsigned n = std::min(avail, 64u);
+    for (unsigned c = 0; c < n; ++c) {
+        char path[96];
+        std::snprintf(path, sizeof(path),
+                      "/sys/devices/system/cpu/cpu%u/cpufreq/cpuinfo_max_freq", c);
+        if (FILE* f = std::fopen(path, "r")) {
+            long khz = 0;
+            if (std::fscanf(f, "%ld", &khz) == 1 && khz > 0) {
+                freqs[c] = khz;
+                if (min_f == 0 || khz < min_f) min_f = khz;
+                if (khz > max_f) max_f = khz;
+            }
+            std::fclose(f);
+        }
+    }
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    unsigned count = 0;
+    if (max_f > min_f && min_f > 0) {
+        for (unsigned c = 0; c < n; ++c) {
+            if (freqs[c] > min_f) {
+                CPU_SET(c, &set);
+                ++count;
+            }
+        }
+    }
+    if (count >= 2 && sched_setaffinity(0, sizeof(set), &set) == 0) {
+        Pinned() = {set, true, what};
+        std::printf("Threads: %s auto-pinned to %u big/prime CPUs (nice %d)\n", what, count,
+                    nice_val);
+    }
+}
+
 /// Puts a pinned thread back on its CPUs when Android reset them: moving the app between cpusets
 /// (foreground / top-app), and the Thor's performance service, give every thread the cpuset's CPUs again, many times a
 /// second. Checked at most once a millisecond (a coarse clock read otherwise); call it from the thread's loop.

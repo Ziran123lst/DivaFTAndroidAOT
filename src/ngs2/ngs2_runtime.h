@@ -56,6 +56,7 @@ constexpr u32 InfiniteRepeats = 0xFFFFFFFF;
 
 struct VoicePort {
     float volume{1.0f};
+    float smoothedVolume{-1.0f};
     s32 matrixId{-1};
     u32 delaySamples{};
     OrbisNgs2Handle destHandle{};
@@ -131,7 +132,7 @@ public:
     void Reset();
     void BeginGrain(u32 numFrames);
     void Mix(std::span<const float> samples, u32 numChannels, u32 numFrames, float volume,
-             std::span<const float> matrix);
+             std::span<const float> matrix, float startVolume = -1.0f);
     void Output(std::span<float> out, u32 outChannels, u32 numFrames) const;
 
     bool IsSetup() const {

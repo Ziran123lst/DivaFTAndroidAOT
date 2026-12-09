@@ -24,27 +24,49 @@ public:
     u32 GetInternalScreenHeight() { static const auto value = u32(Number("BB_INTERNAL_HEIGHT", 1080)); return value; }
     std::string GetPresentMode() { const char* v = std::getenv("BB_PRESENT_MODE"); return v ? v : "Mailbox"; }
     int GetRcasAttenuation() { static const auto value = int(Number("BB_RCAS_ATTENUATION", 250)); return value; }
-    // bbport: Relaxed by default: without readbacks FaceGen reads stale GPU-written vertices
-    // (vertex explosions); in Hunter's Nightmare it costs no measurable frame rate.
-    u32 GetReadbacksMode() { static const auto value = u32(Number("BB_READBACKS", GpuReadbacksMode::Relaxed)); return value; }
+    // bbport: Relaxed by default only for Bloodborne (FaceGen); for Project DIVA FT, GPU readbacks
+    // stall the GPU thread (~30% GPU ticks) with no visual benefit, so default to Disabled unless
+    // BB_READBACKS is explicitly set.
+    u32 GetReadbacksMode() {
+        static const auto value = []() -> u32 {
+            if (const char* v = std::getenv("BB_READBACKS"); v && *v) {
+                return u32(std::strtol(v, nullptr, 10));
+            }
+            const char* aot = std::getenv("BB_AOT");
+            const bool is_bb = aot && (std::string(aot).find("bloodborne") != std::string::npos ||
+                                       std::string(aot).find("CUSA03173") != std::string::npos ||
+                                       std::string(aot).find("CUSA00900") != std::string::npos);
+            return is_bb ? u32(GpuReadbacksMode::Relaxed) : u32(GpuReadbacksMode::Disabled);
+        }();
+        return value;
+    }
     // bbport: uncapped presets (run.sh: BB_VBLANK_HZ=480; 0 means the same): vblank runs at
     // 480 Hz, and a finished frame is presented as soon as it arrives (IsUncappedVblank), not on
-    // the next vblank tick (at the display rate frames alternated 10/20 ms at 100 Hz: judder; at
-    // 480 Hz they snap to ~2.1 ms steps). The frame rate is not limited unless BB_FPS_LIMIT
-    // (launcher: "FPS limit") asks for it. Other values are used as given (60/90: the
-    // fixed-timestep presets, flips on vblank ticks).
+    // the next vblank tick. For Project DIVA FT, even when the launcher passes BB_VBLANK_HZ=60,
+    // upgrade to 240 Hz uncapped vblank so a 17 ms frame presents immediately instead of stalling
+    // a full 16.6 ms down to 30 FPS (DIVA's own 60 FPS loop still paces cleanly at 60.0 FPS).
     u32 GetVblankFrequency() {
         static const u32 value = [] {
-            const long hz = Number("BB_VBLANK_HZ", 60);
-            return hz > 0 ? u32(hz) : 480u;
+            const char* v = std::getenv("BB_VBLANK_HZ");
+            if (v && std::string(v) == "force60") {
+                return 60u;
+            }
+            const long hz = Number("BB_VBLANK_HZ", 240);
+            if (hz <= 0) {
+                return 480u;
+            }
+            if (hz == 60) {
+                return 240u;
+            }
+            return u32(hz);
         }();
         return value;
     }
     /// Vblank faster than any fixed-timestep preset (above 120 Hz, or 0): flips at once.
     bool IsUncappedVblank() {
-        static const bool value = [] {
-            const long hz = Number("BB_VBLANK_HZ", 60);
-            return hz <= 0 || hz > 120;
+        static const bool value = [this] {
+            const u32 hz = GetVblankFrequency();
+            return hz == 0 || hz > 120;
         }();
         return value;
     }
