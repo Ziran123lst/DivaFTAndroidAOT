@@ -2,192 +2,107 @@
 
 <div align="center">
 
-**把 PS4 的《初音未来 Project DIVA Future Tone DX》(CUSA08053) 原生移植到 Android**
+**将 PS4《初音未来 Project DIVA Future Tone DX》(CUSA08053) 原生 AOT 移植至 Android（ARM64）**
 
 [![Android](https://img.shields.io/badge/Android-9%2B-3ddc84?logo=android&logoColor=white)](https://www.android.com/)
 [![Arch](https://img.shields.io/badge/Arch-ARM64-8b1e1e)](https://en.wikipedia.org/wiki/AArch64)
+[![Release](https://img.shields.io/badge/Release-v15.0--SaveFix-0969da)](https://github.com/Ziran123lst/divaft-aot/releases)
 [![License](https://img.shields.io/badge/license-GPL--2.0--or--later-blue)](LICENSE)
 
 </div>
 
-> **这是什么**：这是**原生移植，不是模拟器**。游戏代码经 AOT 预先编译为 ARM64 native code，GPU 命令与着色器由 shadPS4 渲染后端翻译成 Vulkan，直接在 Android 上运行。你需要自备正版游戏文件。
+> **这是什么**：本项目是**原生 AOT 移植，而非传统模拟器**。游戏主体 x86-64 代码经静态重编译为 ARM64 原生指令（`libbbaot.so`），GPU 命令与 GCN 着色器由 shadPS4 Vulkan 后端直接翻译执行，音频由原生移植的 `libSceNgs2` DSP + 128-filter HE-VAG 解码器输出。**需要用户自备正版游戏文件**。
 >
-> **当前状态（如实）**：**能正常进入并游玩游戏，但帧率偏低、且没有声音**。黑屏/卡死已解决；性能与音频仍在攻坚中。详见 [`CURRENT_SITUATION.md`](CURRENT_SITUATION.md)。不谎报进展。
+> **当前实测状态（v15.0，骁龙 / Adreno Turnip）**：
+> - **3D 性能**：720p *Weekender Girl* 3D PV **满帧 60.0 FPS**（`median 16.66 ms`，`stddev 0.72 ms`），1080p GSR2 约 59.8 FPS。
+> - **画面质量**：3D 渲染正常，无黑块 / 花屏（已修复 `fast_clear_cs` 元数据覆盖与 1088 对齐渲染目标）。
+> - **音频与延迟**：完整 BGM + `.farc` 音效无爆音（128 组 4-tap 浮点 HE-VAG 滤波器 + VAG 硬件终止符处理），端到端音频延迟约 **21–32 ms**。
+> - **存档系统**：支持新建存档、重启读档、曲终自动存档与持久化写入，已修复读档为空、新建存档失败、曲后自动存档 AOT 缺失闪退（`+0x118465`）及存档弹窗崩溃。
 
 ---
 
 ## 运行截图
 
-游戏在本项目下的实际运行画面（含屏幕虚拟手柄）：
-
 | 标题画面 | 3D 演出场景 |
 |:---:|:---:|
 | ![标题画面](docs/images/diva-title-screen.jpg) | ![Miku 3D 场景](docs/images/diva-gameplay-miku.jpg) |
-| *Press ○ 进入游戏，虚拟按键覆盖在画面上* | *角色模块与舞台场景实时渲染* |
+| *Press ○ 进入游戏，虚拟按键覆盖在画面上* | *角色模块与舞台场景 60 FPS 实时渲染* |
 
 <p align="center">
   <img src="docs/images/diva-tutorial.jpg" alt="教学画面" width="45%">
-  <br><sub>教学 / 剧情画面，右上角"手柄"按钮可切换虚拟手柄显示</sub>
+  <br><sub>教学 / 演出画面，右上角「手柄」按钮可切换虚拟手柄显示</sub>
 </p>
 
 ---
 
-## 目录
+## 核心特性
 
-- [特性](#特性)
-- [如何运行](#如何运行)
-- [操作方式](#操作方式)
-- [性能设置](#性能设置)
-- [当前已知问题](#当前已知问题)
-- [项目结构](#项目结构)
-- [版本历史](#版本历史)
-- [构建](#构建)
-- [文档索引](#文档索引)
-- [致谢](#致谢)
-
----
-
-## 特性
-
-- **原生 ARM64 执行**：游戏代码 AOT 编译成 `libbbaot.so`，运行时不做指令翻译，效率高。
-- **shadPS4 Vulkan 渲染后端**：PS4 GPU 命令与 GCN 着色器在设备 Vulkan 上翻译执行；支持 Adreno（骁龙）设备。
-- **屏幕虚拟手柄**：完整的 PS4 按键映射（L1/L2/L3/R1/R2/R3、双摇杆、方向键、△○×□、触控板），可显示/隐藏与调整布局。
-- **性能设置面板**：分辨率预设、升采样器（FSR/GSR）、帧率上限、纹理质量、异步着色器等可调。
-- **实时 FPS HUD**：可叠加显示帧率与渲染统计。
-- **存档支持**：游戏存档读写已打通（含存档 GUI 与错误诊断）。
-- **引擎级优化**：已移植 shadPS4 官方 `fast_shader_math`（v6.0），two-stage draw pipe 等。
+- **原生 ARM64 AOT 执行（`libbbaot.so` + `libbbcpu.so`）**：零运行时 JIT 指令翻译开销，并在 `libbbcpu.so` 中补齐了曲后存档 UI 状态机 `+0x1182e0` 遗漏的 3 个跳转表分支（`+0x118357`、`+0x118542`、`+0x118465`）。
+- **shadPS4 Vulkan 渲染后端（`libbbgpu.so`）**：
+  - 针对 Adreno Turnip 深度优化，消除 `WaitDeferredSignals` 40.4% 停顿与 `flips_in_flight` 360 帧死锁。
+  - `BB_VBLANK_HZ=240` 内部垂直同步 + 60 FPS 追帧节拍；`fast_clear_cs` 保护 HTILE/CMASK 元数据不误清；支持 2048→1024 阴影缩放、GSR2/FSR 升采样与 `fast_shader_math`。
+- **完整 `libSceNgs2` 音频管线 + 低延迟通道**：
+  - 移植 shadPS4 `libSceNgs2`（`src/ngs2/*` + `src/ngs2_bridge.cpp`）与 128-filter 4-tap PS4 HE-VAG 解码器。
+  - 4 KiB 非阻塞 `O_NONBLOCK` 事件驱动 FIFO（`src/runtime_audio.c`）+ Android `AudioTrack` `PERFORMANCE_MODE_LOW_LATENCY` / `THREAD_PRIORITY_URGENT_AUDIO`（`AudioBridge.java`），实测端到端延迟 ~21–32 ms。
+- **完整存档与对话框支持（`libSceSaveData` + `libSceSaveDataDialog`）**：
+  - 正确遵守 PS4 `SaveDataDialogResult` 规范（保留调用方 `dirName` / `param` 缓冲区指针；`newItem` 返回空串触发 `MODE_CREATE`）。
+  - 实现 `sceSaveDataUmountWithBackup`、`sceSaveDataCheckBackupData`、`sceSaveDataRestoreBackupData`、`sceSaveDataTransferringMount` 等全部 DIVA 导入接口，并在 Android FUSE 存储（`/storage/emulated/0`）上验证原子提交。
+- **屏幕虚拟手柄 & 实体手柄**：完整 PS4 按键映射（△○×□、方向键、双摇杆、L1/L2/L3/R1/R2/R3、触控板、OPTIONS），支持隐藏与布局调整。
 
 ---
 
-## 如何运行
+## 快速开始
 
-1. **安装 APK**：从 [`releases/`](releases/) 下载最新 `DIVA-Launcher-v7.0-AudioFix.apk` 并安装（签名与既有版本一致，可直接覆盖；若从其他签名版本升级需先卸载）。
-2. **准备游戏文件**：把正版 DIVA/FTDX（CUSA08053）的游戏目录放到手机存储（包含 `eboot.bin`、`sce_module/`、`sce_sys/` 等）。**需要用户自备游戏**。
-3. **启动并选择游戏目录**：在启动器里指定游戏文件夹。
-4. **开始游戏**：首次启动会做初始化，之后按提示进入。
-5. **抓取日志**：出问题时把 `diva-boot.log`、`bbpresent-diag.log`、`bbport.ini` 一起提供，便于定位。
+1. **下载并安装最新 APK**：前往 [Releases](https://github.com/Ziran123lst/divaft-aot/releases) 或 [`releases/DIVA-Launcher-v15-SaveFix.apk`](releases/DIVA-Launcher-v15-SaveFix.apk) 下载安装（使用同一调试密钥签名，支持从 v10–v14 直接覆盖升级）。
+2. **准备游戏文件**：将正版 PS4《初音未来 Project DIVA Future Tone DX》(CUSA08053) 解包目录放置到手机存储中（需包含 `eboot.bin`、`sce_module/`、`sce_sys/` 等）。
+3. **启动游戏**：在启动器中选择游戏目录与数据目录，推荐使用内置 **Turnip 驱动**。
+4. **问题反馈**：如遇异常，请附带数据目录下的 `diva-boot.log`、`bbpresent-diag.log` 与 `bbport.ini`。
 
-> Mali GPU 设备未获支持；本项目主要针对骁龙 Adreno 设备。
-
----
-
-## 操作方式
-
-游戏内点击右上角 **"手柄"** 按钮可切换虚拟手柄的显示/隐藏。虚拟手柄布局：
-
-- **左上**：L2 / L1 / 触控板 / 隐藏 / OPTIONS / R1 / R2
-- **左侧**：方向键 + 左摇杆
-- **右侧**：△○×□ + 右摇杆
-- **底部**：L3 / R3
-
-同时支持连接实体手柄（按键重映射可在设置里调整）。
+> 主要针对骁龙 Adreno（a7xx + Turnip）设备开发与测试；Mali GPU 暂未支持。
 
 ---
 
-## 性能设置
+## 版本演进（v11 – v15）
 
-启动器的性能设置面板提供以下选项：
-
-| 选项 | 说明 |
+| 版本 | 核心里程碑 |
 |---|---|
-| 分辨率预设 | 原生 1920×1080 / 960×540 / 640×360 等内部渲染分辨率 |
-| 升采样器 | FSR / GSR / 关闭 |
-| 帧率上限 | 可配置 FPS 上限 |
-| 纹理质量 | 全质量 / 四分之一等 |
-| 异步着色器 | 异步编译开关 |
-| FPS HUD | 实时显示帧率与渲染统计 |
+| **v15.0-SaveFix** | 修复读档永远为空、新建存档 `ERR_NOT_FOUND`、曲终自动存档 `+0x118465` AOT 缺失闪退、以及 `SaveDialogBridge` 弹窗崩溃；真机验证新建/读档/曲后自动存档全链路持久化。 |
+| **v14.0-AudioFix** | 实现完整 128 组 4-tap 浮点 HE-VAG 解码器与 VAG 终止符处理，彻底消除 `.farc` 爆音；重构音频 FIFO 与 `AudioTrack` 低延迟路径，延迟从 ~500 ms 降至 ~21–32 ms。 |
+| **v13.0-60FPS** | 修复 `flips_in_flight` 死锁与 `WaitDeferredSignals` 40.4% 停顿，启用 240 Hz 内部 vblank + 60 FPS 追帧，720p *Weekender Girl* 3D PV 达到 **60.0 FPS**。 |
+| **v12.0-3DFix** | 修复 `fast_clear_cs` 误清元数据导致的 3D 黑块与花屏，修正 1088 对齐渲染目标与 2048→1024 阴影缩放。 |
+| **v11.0-AudioPerfFix** | 移植 shadPS4 `libSceNgs2` DSP 引擎，首次打通完整游戏音频输出。 |
 
-**关于流畅度的实话**：当前复杂 3D 场景实测约 21–28 FPS，瓶颈在 CPU 侧的 draw 提交与内存管理（GPU idle 达 81–86%），不在图形算力。降低内部渲染分辨率与换用轻量升采样器是当前最直接可行的改善手段。详见 [`CURRENT_SITUATION.md`](CURRENT_SITUATION.md)。
-
----
-
-## 当前已知问题
-
-| 问题 | 状态 | 说明 |
-|---|---|---|
-| 黑屏 / 卡死 | ✅ 已解决 | 定位为 so byte patch 引起；v5.0（=v3.7 稳定基准）起不再出现 |
-| 卡顿（21–28 FPS） | ⚠️ 未解决 | 瓶颈为 CPU draw 提交/内存管理，非 GPU 算力；fast math 帮助有限 |
-| 没有声音 | ⚠️ 未解决 | guest 音频产出与 native 写 FIFO 正常；Java AudioTrack 播放段是日志盲区，v7.0 已修部分隐患但待确认 |
-
-诚实说明：以上均未使用未验证的猜测冒充根因。每一项都有对应的日志证据或明确标注为"待确认"。
+历史版本（v1.x–v10）说明见 [`releases/`](releases/)。
 
 ---
 
 ## 项目结构
 
+```text
+divaft-aot/
+├── src/                  # HLE 运行时（probe.c、runtime_savedata.c、runtime_services.c、runtime_audio.c、ngs2/）
+├── cpu/                  # libbbcpu.so：ARM64 AOT 调度器与缺失分支回退（guest_cpu_aot.cpp）
+├── gpu/                  # libbbgpu.so：shadPS4 Vulkan 渲染后端与 Adreno 优化
+├── divaft-port/          # DIVA 专属移植层（Android Launcher Java、构建脚本、补丁、文档）
+├── docs/                 # 技术专题文档（存档修复、架构设计、历史记录）
+├── releases/             # 各版本 APK、SHA-256 校验与发布说明
+└── build.sh              # 构建脚本
 ```
-.
-├── src/                    # Bionic 运行时（HLE 系统库：audio/file/save/pad/... ）
-├── gpu/shadps4/            # shadPS4 渲染后端（Vulkan、着色器翻译、pipeline）
-├── cpu/                    # guest CPU 接口
-├── launcher/               # 引擎侧 launcher 脚本
-├── divaft-port/            # DIVA 移植工程层
-│   ├── aot/                # AOT 流程、launcher、overlay、补丁
-│   ├── runtime/            # DIVA 运行时数据
-│   ├── shader_build/       # 着色器构建
-│   └── docs/               # 移交文档
-├── docs/images/            # 运行截图
-├── releases/               # 各版本 APK、说明、性能优化研究报告
-├── CURRENT_SITUATION.md    # 当前处境（本文配套，如实记录）
-├── PROJECT_HANDOFF.md      # 工程接续总入口
-└── README.engine.md        # fork 来源 Bloodborne-Android 的引擎原始 README
-```
-
-本仓库根目录是从 [Bloodborne-Android](https://github.com/ducvd89/Bloodborne-Android) fork 的运行时引擎，DIVA 专属部分集中在 `divaft-port/`。
-
----
-
-## 版本历史
-
-| 版本 | 关键变化 |
-|---|---|
-| v1.x | 存档 GUI 与错误诊断、AOT 保存修复 |
-| v2.x | 诊断版本、空目录挂载修复 |
-| v3.0–3.3 | 性能设置面板、场景缩放、纹理质量、帧生成 |
-| **v3.7** | **稳定基准**：native 强制 flip_rate=0，解锁 30fps 锁，不卡死 |
-| v3.8–4.2 | d7 性能配置实验 → 黑屏/中途卡死（已弃用） |
-| **v5.0** | **回到 v3.7 逐字节稳定基准** |
-| v6.0 | 移植 shadPS4 `fast_shader_math`，重编 `libbbgpu.so` |
-| **v7.0** | Java `AudioBridge` 无声隐患修复 + 诊断 |
-
-完整变更见各版本提交记录与 `releases/` 下的版本说明。
-
----
-
-## 构建
-
-DIVA launcher 的构建脚本在 `divaft_Android/tools/build_diva_launcher.sh`（本地工作副本）。引擎 so 的增量构建：
-
-```bash
-cd _build/bb-android
-ninja -C out/bionic/gpu bbgpu
-```
-
-DOC：DIVA 移植的完整构建与接续流程见 [`PROJECT_HANDOFF.md`](PROJECT_HANDOFF.md) 和 [`divaft-port/aot/docs/FTDX-移交文档.md`](divaft-port/aot/docs/FTDX-移交文档.md)。
 
 ---
 
 ## 文档索引
 
-| 文档 | 内容 |
-|---|---|
-| [`CURRENT_SITUATION.md`](CURRENT_SITUATION.md) | **当前处境**：真实现状、版本演化、未解问题、技术路线 |
-| [`PROJECT_HANDOFF.md`](PROJECT_HANDOFF.md) | 工程接续总入口 |
-| [`releases/PS4AOT性能优化研究报告.md`](releases/PS4AOT性能优化研究报告.md) | PS4 原生移植性能优化研究 |
-| [`releases/README-v6.0-FastMath.md`](releases/README-v6.0-FastMath.md) | fast math 版说明 |
-| [`releases/README-v7.0-AudioFix.md`](releases/README-v7.0-AudioFix.md) | 音频修复版说明 |
-| [`README.engine.md`](README.engine.md) | fork 来源引擎原始 README |
+- [`CURRENT_SITUATION.md`](CURRENT_SITUATION.md) — 当前真实运行状态、性能基准与版本演进总览
+- [`PROJECT_HANDOFF.md`](PROJECT_HANDOFF.md) — 工程架构、关键实现细节、构建流程与开发者接续指南
+- [`docs/SAVEDIALOG-FIX.md`](docs/SAVEDIALOG-FIX.md) — 存档读写、对话框协议与曲后 `+0x118465` 闪退修复详解
+- [`releases/README-v15-SaveFix.md`](releases/README-v15-SaveFix.md) — v15.0 详细更新日志
+- [`divaft-port/README.md`](divaft-port/README.md) / [`divaft-port/aot/README.md`](divaft-port/aot/README.md) — DIVA 移植层与 Android 启动器说明
 
 ---
 
 ## 致谢
 
-本项目基于 [Bloodborne-Android](https://github.com/ducvd89/Bloodborne-Android) 的运行时引擎，使用 shadPS4 的渲染后端思想，并借鉴多个 PS4 原生移植项目的优化经验。游戏《初音未来 Project DIVA Future Tone DX》版权归 SEGA / Crypton Future Media 所有；本项目不分发游戏内容，请自备正版。
-
----
-
-<div align="center">
-
-**项目所有者**：[@Ziran123lst](https://github.com/Ziran123lst) · **仓库**：[divaft-aot](https://github.com/Ziran123lst/divaft-aot)
-
-</div>
+- [Bloodborne-Android](https://github.com/ducvd89/Bloodborne-Android) & [Bloodborne-android-rebuild-tool](https://github.com/ducvd89/Bloodborne-android-rebuild-tool) — AOT 重编译与 Android 运行时底座
+- [shadPS4](https://github.com/shadps4-emu/shadPS4) — Vulkan GPU 后端、`libSceNgs2` 与 `libSceSaveData` 参考实现
+- [Mesa Turnip](https://gitlab.freedesktop.org/mesa/mesa) — Adreno 开源 Vulkan 驱动

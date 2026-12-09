@@ -12,6 +12,7 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -172,7 +173,7 @@ final class SaveDialogBridge {
         LinearLayout list = new LinearLayout(activity);
         list.setOrientation(LinearLayout.VERTICAL);
 
-        addSlotButton(list, "新建存档", seq, "NEW", true);
+        if (disp == 1) addSlotButton(list, "新建存档", seq, "NEW", true);
         for (String s : existing) addSlotButton(list, "存档 " + s, seq, s, false);
         if (existing.isEmpty()) {
             TextView empty = new TextView(activity);
@@ -183,7 +184,7 @@ final class SaveDialogBridge {
             empty.setPadding(0, dp(20), 0, dp(20));
             list.addView(empty);
         }
-        scroll.addView(list, new ScrollView.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+        scroll.addView(list, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
         root.addView(scroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 

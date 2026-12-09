@@ -20,6 +20,7 @@
 
 #define ERR_PARAMETER ((int32_t)0x809F0000)
 #define ERR_NOT_INITIALIZED ((int32_t)0x809F0001)
+#define ERR_BUSY ((int32_t)0x809F0003)
 #define ERR_NOT_MOUNTED ((int32_t)0x809F0004)
 #define ERR_EXISTS ((int32_t)0x809F0007)
 #define ERR_NOT_FOUND ((int32_t)0x809F0008)
@@ -56,6 +57,12 @@ typedef struct { uint64_t blocks, free_blocks; uint8_t reserved[32]; } SearchInf
 typedef struct { uint32_t hits; int32_t pad; DirName *names; uint32_t names_capacity, set_count;
                  Param *params; SearchInfo *infos; uint8_t reserved[12]; int32_t pad2; } SearchResult;
 typedef struct { const void *buffer; uint64_t buffer_size, data_size; uint8_t reserved[32]; } Icon;
+typedef struct { int32_t user; int32_t pad; const TitleId *title; const DirName *dir;
+                 Param *param; Icon *icon; uint8_t reserved[32]; } CheckBackup;
+typedef struct { int32_t user; int32_t pad; const TitleId *title; const DirName *dir;
+                 const void *fingerprint; uint32_t unused; uint8_t reserved[32]; int32_t pad2; } RestoreBackup;
+typedef struct { int32_t user; int32_t pad; const TitleId *title; const DirName *dir;
+                 const void *fingerprint; uint8_t reserved[32]; } TransferMount;
 _Static_assert(sizeof(Param)==1328,"OrbisSaveDataParam layout");
 _Static_assert(sizeof(Mount1)==80 && sizeof(Mount2)==64,"OrbisSaveDataMount layouts");
 _Static_assert(sizeof(MountResult)==64,"OrbisSaveDataMountResult layout");
@@ -187,12 +194,30 @@ static int32_t mount(int32_t user, const char *title, const DirName *dir, uint32
                dir?(int)valid_mount_name(dir->data,sizeof(dir->data)):0);
         return ERR_PARAMETER;
     }
-    char base[600], host[640], meta[680];
+    char base[600], host[640], meta[680], pfile[720];
     root(user,title,base,sizeof(base));
-    snprintf(host,sizeof(host),"%s/%s",base,dir->data);
-    snprintf(meta,sizeof(meta),"%s/%s.sce_sys",base,dir->data);
+    if (dir->data[0]) {
+        snprintf(host,sizeof(host),"%s/%s",base,dir->data);
+        snprintf(meta,sizeof(meta),"%s/%s.sce_sys",base,dir->data);
+    } else {
+        snprintf(host,sizeof(host),"%s",base);
+        snprintf(meta,sizeof(meta),"%s/.sce_sys",base);
+    }
+    snprintf(pfile,sizeof(pfile),"%s/param.bin",meta);
     struct stat st;
-    int exists=!stat(host,&st) && S_ISDIR(st.st_mode);
+    /* Match shadPS4 SaveInstance::Exists(): check metadata param file rather than S_ISDIR(host),
+     * so an empty dirName ("") or an interrupted empty folder is not mistaken for an existing save. */
+    int exists=!stat(pfile,&st) && S_ISREG(st.st_mode);
+    if (!exists && dir->data[0] && !stat(host,&st) && S_ISDIR(st.st_mode)) {
+        /* Compatibility with a pre-populated save folder that lacks param.bin but has save files. */
+        DIR *hd=opendir(host);
+        if (hd) {
+            for (struct dirent *de; (de=readdir(hd));) {
+                if (de->d_name[0]!='.') { exists=1; break; }
+            }
+            closedir(hd);
+        }
+    }
     printf("Runtime: sceSaveData TRACE mount dir='%s' mode=0x%x exists=%d base='%s'\n",
            dir->data,mode,exists,base);
     if ((mode & MODE_CREATE) && exists) return ERR_EXISTS;
@@ -200,11 +225,11 @@ static int32_t mount(int32_t user, const char *title, const DirName *dir, uint32
     pthread_mutex_lock(&lock);
     int slot=-1;
     for (int i=0;i<SLOTS;++i) {
-        if (slots[i].used && !strcmp(slots[i].host,host)) { pthread_mutex_unlock(&lock); return ERR_BAD_MOUNTED; }
+        if (slots[i].used && !strcmp(slots[i].host,host)) { pthread_mutex_unlock(&lock); return ERR_BUSY; }
         if (!slots[i].used && slot<0) slot=i;
     }
     if (slot<0) { pthread_mutex_unlock(&lock); return ERR_MOUNT_FULL; }
-    if (!exists && (make_dirs(host) || make_dirs(meta))) { pthread_mutex_unlock(&lock); return ERR_INTERNAL; }
+    if ((make_dirs(host) || make_dirs(meta))) { pthread_mutex_unlock(&lock); return ERR_INTERNAL; }
     if (!exists) { Param empty={0}; write_param(meta,&empty); }
     slots[slot].used=1;
     snprintf(slots[slot].host,sizeof(slots[slot].host),"%s",host);
@@ -239,19 +264,46 @@ static int slot_of(const MountPoint *point) {
     return slot>=0 && slot<SLOTS && slots[slot].used ? slot : -1;
 }
 static ABI int32_t save_umount(const MountPoint *point) {
-    if (!initialized) return ERR_NOT_INITIALIZED;
+    if (!initialized) return trace_ret("Umount",ERR_NOT_INITIALIZED);
+    if (!point) return trace_ret("Umount",ERR_PARAMETER);
     pthread_mutex_lock(&lock);
     int slot=slot_of(point);
-    if (slot>=0) { runtime_file_unmount(point->data); slots[slot].used=0; }
+    if (slot>=0) {
+        runtime_file_unmount(point->data);
+        slots[slot].used=0;
+    }
     pthread_mutex_unlock(&lock);
-    return slot>=0 ? 0 : ERR_NOT_FOUND;
+    return trace_ret("Umount",slot>=0 ? 0 : ERR_NOT_MOUNTED);
+}
+static ABI int32_t save_umount_backup(const MountPoint *point) {
+    printf("Runtime: sceSaveData TRACE UmountWithBackup point='%s'\n",point ? point->data : "(null)");
+    return save_umount(point);
+}
+static ABI int32_t save_check_backup(const CheckBackup *c) {
+    if (!initialized) return trace_ret("CheckBackupData",ERR_NOT_INITIALIZED);
+    if (!c || !c->dir) return trace_ret("CheckBackupData",ERR_PARAMETER);
+    printf("Runtime: sceSaveData TRACE CheckBackupData user=%d dir='%s'\n",c->user,c->dir->data);
+    return trace_ret("CheckBackupData",ERR_NOT_FOUND);
+}
+static ABI int32_t save_restore_backup(const RestoreBackup *r) {
+    if (!initialized) return trace_ret("RestoreBackupData",ERR_NOT_INITIALIZED);
+    if (!r || !r->dir) return trace_ret("RestoreBackupData",ERR_PARAMETER);
+    printf("Runtime: sceSaveData TRACE RestoreBackupData user=%d dir='%s'\n",r->user,r->dir->data);
+    return trace_ret("RestoreBackupData",ERR_NOT_FOUND);
+}
+static ABI int32_t save_transfer_mount(const TransferMount *m, MountResult *result) {
+    if (!initialized) return trace_ret("TransferringMount",ERR_NOT_INITIALIZED);
+    if (!m || !m->title || !m->dir || !result) return trace_ret("TransferringMount",ERR_PARAMETER);
+    printf("Runtime: sceSaveData TRACE TransferringMount user=%d title='%s' dir='%s'\n",
+           m->user,m->title->data,m->dir->data);
+    return trace_ret("TransferringMount",mount(m->user,m->title->data,m->dir,MODE_RDONLY,result));
 }
 static ABI int32_t save_set_param(const MountPoint *point, uint32_t type, const void *buffer, uint64_t size) {
-    if (!initialized) return ERR_NOT_INITIALIZED;
-    if (!buffer) return ERR_PARAMETER;
+    if (!initialized) return trace_ret("SetParam",ERR_NOT_INITIALIZED);
+    if (!buffer) return trace_ret("SetParam",ERR_PARAMETER);
     pthread_mutex_lock(&lock);
     int slot=slot_of(point);
-    if (slot<0) { pthread_mutex_unlock(&lock); return ERR_NOT_MOUNTED; }
+    if (slot<0) { pthread_mutex_unlock(&lock); return trace_ret("SetParam",ERR_NOT_MOUNTED); }
     Param p; read_param(slots[slot].meta,&p);
     switch (type) {
     case 0: if (size<sizeof(Param)) goto bad; memcpy(&p,buffer,sizeof(p)); break;     /* ALL */
@@ -263,14 +315,15 @@ static ABI int32_t save_set_param(const MountPoint *point, uint32_t type, const 
     }
     write_param(slots[slot].meta,&p);
     pthread_mutex_unlock(&lock);
-    return 0;
+    printf("Runtime: sceSaveData TRACE SetParam point='%s' type=%u size=%llu\n",point->data,type,(unsigned long long)size);
+    return trace_ret("SetParam",0);
 bad:
     pthread_mutex_unlock(&lock);
-    return ERR_PARAMETER;
+    return trace_ret("SetParam",ERR_PARAMETER);
 }
 static ABI int32_t save_icon(const MountPoint *point, const Icon *icon) {
-    if (!initialized) return ERR_NOT_INITIALIZED;
-    if (!icon || !icon->buffer) return ERR_PARAMETER;
+    if (!initialized) return trace_ret("SaveIcon",ERR_NOT_INITIALIZED);
+    if (!icon || !icon->buffer) return trace_ret("SaveIcon",ERR_PARAMETER);
     pthread_mutex_lock(&lock);
     int slot=slot_of(point);
     int32_t r=ERR_NOT_MOUNTED;
@@ -279,21 +332,22 @@ static ABI int32_t save_icon(const MountPoint *point, const Icon *icon) {
         r=write_atomic(path,icon->buffer,icon->data_size) ? ERR_INTERNAL : 0;
     }
     pthread_mutex_unlock(&lock);
-    return r;
+    printf("Runtime: sceSaveData TRACE SaveIcon point='%s' size=%llu\n",point?point->data:"(null)",icon?(unsigned long long)icon->data_size:0ULL);
+    return trace_ret("SaveIcon",r);
 }
 static ABI int32_t save_delete(const Delete *d) {
-    if (!initialized) return ERR_NOT_INITIALIZED;
-    if (!d || !d->dir || !valid_name(d->dir->data,sizeof(d->dir->data))) return ERR_PARAMETER;
+    if (!initialized) return trace_ret("Delete",ERR_NOT_INITIALIZED);
+    if (!d || !d->dir || !valid_name(d->dir->data,sizeof(d->dir->data))) return trace_ret("Delete",ERR_PARAMETER);
     char base[600], host[640], meta[680];
     root(d->user,d->title ? d->title->data : NULL,base,sizeof(base));
     snprintf(host,sizeof(host),"%s/%s",base,d->dir->data);
     snprintf(meta,sizeof(meta),"%s/%s.sce_sys",base,d->dir->data);
     struct stat st;
-    if (stat(host,&st)) return ERR_NOT_FOUND;
+    if (stat(host,&st)) return trace_ret("Delete",ERR_NOT_FOUND);
     nftw(host,remove_entry,16,FTW_DEPTH|FTW_PHYS);
     nftw(meta,remove_entry,16,FTW_DEPTH|FTW_PHYS);
     printf("Runtime: save data '%s' deleted\n",d->dir->data);
-    return 0;
+    return trace_ret("Delete",0);
 }
 /* SQL-LIKE pattern: % any run, _ one character. */
 static int like(const char *s, const char *p) {
@@ -342,7 +396,9 @@ static ABI int32_t save_search(const SearchCond *cond, SearchResult *result) {
     }
     result->set_count=set;
     free(entries);
-    return 0;
+    printf("Runtime: sceSaveData TRACE DirNameSearch user=%d pattern='%s' -> hits=%u set=%u\n",
+           cond->user, (cond->dir && cond->dir->data[0]) ? cond->dir->data : "*", result->hits, set);
+    return trace_ret("DirNameSearch",0);
 }
 /* SaveDataMemory: one fixed-size blob per user/title. */
 static ABI int32_t memory_setup(int32_t user, uint64_t size, const Param *param) {
@@ -400,7 +456,10 @@ static ABI int32_t save_get_event_result(const void *param, void *event) {
 static const RuntimeExport exports[]={
     {"sceSaveDataInitialize",save_initialize}, {"sceSaveDataInitialize2",save_initialize},
     {"sceSaveDataInitialize3",save_initialize}, {"sceSaveDataTerminate",save_terminate},
-    {"sceSaveDataMount",save_mount}, {"sceSaveDataMount2",save_mount2}, {"sceSaveDataUmount",save_umount},
+    {"sceSaveDataMount",save_mount}, {"sceSaveDataMount2",save_mount2},
+    {"sceSaveDataTransferringMount",save_transfer_mount},
+    {"sceSaveDataUmount",save_umount}, {"sceSaveDataUmountWithBackup",save_umount_backup},
+    {"sceSaveDataCheckBackupData",save_check_backup}, {"sceSaveDataRestoreBackupData",save_restore_backup},
     {"sceSaveDataSetParam",save_set_param}, {"sceSaveDataSaveIcon",save_icon}, {"sceSaveDataDelete",save_delete},
     {"sceSaveDataDirNameSearch",save_search},
     {"sceSaveDataSetupSaveDataMemory",memory_setup}, {"sceSaveDataGetSaveDataMemory",memory_get},

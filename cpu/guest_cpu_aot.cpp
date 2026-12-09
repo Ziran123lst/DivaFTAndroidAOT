@@ -526,6 +526,134 @@ bool IsUnitEntry(uint64_t offset) {
     return at != end && at->vaddr == offset;
 }
 
+// Hand-lowered fallback for the 3 jump-table cases of CUSA08053's post-song save UI state machine (+0x1182e0)
+// that libbbaot.so (57134 units) omitted: case 2 (+0x118357), case 3 (+0x118542), and case 7 (+0x118465).
+// Guarded by an exact byte signature check at +0x118465 so it only ever activates on this exact binary.
+[[gnu::noinline]] void Slow(GuestState* s, uint64_t target, bool tail);
+[[gnu::noinline]] bool DivaSaveSwitchFallback(GuestState* s, uint64_t offset) {
+    if (offset != 0x118465 && offset != 0x118357 && offset != 0x118542) return false;
+    if (E.size < 0xb14000) return false;
+    static constexpr unsigned char sig[8] = {0xbe, 0x03, 0x00, 0x00, 0x00, 0xba, 0x03, 0x00};
+    if (std::memcmp(reinterpret_cast<const void*>(E.base + 0x118465), sig, sizeof(sig)) != 0) return false;
+
+    auto CallGuest = [&](uint64_t callee_off, uint64_t ret_off) {
+        s->gregs[RSP] -= 8;
+        *reinterpret_cast<uint64_t*>(s->gregs[RSP]) = E.base + ret_off;
+        s->rip = E.base + callee_off;
+        if (UnitFn u = Lookup(callee_off)) u(s);
+        else Slow(s, E.base + callee_off, false);
+    };
+    auto EpilogueRet = [&]() {
+        s->gregs[RBX] = *reinterpret_cast<uint64_t*>(s->gregs[RSP]); s->gregs[RSP] += 8;
+        s->gregs[R14] = *reinterpret_cast<uint64_t*>(s->gregs[RSP]); s->gregs[RSP] += 8;
+        s->gregs[RBP] = *reinterpret_cast<uint64_t*>(s->gregs[RSP]); s->gregs[RSP] += 8;
+        s->rip        = *reinterpret_cast<uint64_t*>(s->gregs[RSP]); s->gregs[RSP] += 8;
+    };
+    auto EpilogueTail = [&](uint64_t tail_off) {
+        s->gregs[RBX] = *reinterpret_cast<uint64_t*>(s->gregs[RSP]); s->gregs[RSP] += 8;
+        s->gregs[R14] = *reinterpret_cast<uint64_t*>(s->gregs[RSP]); s->gregs[RSP] += 8;
+        s->gregs[RBP] = *reinterpret_cast<uint64_t*>(s->gregs[RSP]); s->gregs[RSP] += 8;
+        s->rip = E.base + tail_off;
+        if (UnitFn u = Lookup(tail_off)) u(s);
+        else Slow(s, E.base + tail_off, true);
+    };
+    auto LoadXmm0F32 = [&](uint64_t off) {
+        std::memset(s->xmm.sse.data[0], 0, 16);
+        std::memcpy(s->xmm.sse.data[0], reinterpret_cast<const void*>(E.base + off), 4);
+        std::memset(s->avx_high[0], 0, 16);
+    };
+
+    if (offset == 0x118357) {
+        // Case 2: check flags -> either state 10 (+0x1184f1) or state 3 -> case 3 (+0x118542)
+        CallGuest(0x1a2f50, 0x11835c);
+        if ((s->gregs[RAX] & 0xff) != 0) {
+            CallGuest(0x1a33b0, 0x118369);
+            bool go10 = (s->gregs[RAX] & 0xff) != 0;
+            if (!go10) {
+                CallGuest(0x1a3410, 0x118372);
+                go10 = (s->gregs[RAX] & 0xff) != 0;
+            }
+            if (go10) {
+                *reinterpret_cast<uint32_t*>(s->gregs[R14] + 124) = 10;
+                s->gregs[RAX] = E.base + 0xb13b68;
+                LoadXmm0F32(0x802738);
+                s->gregs[RSI] = 1;
+                s->gregs[RDI] = *reinterpret_cast<uint64_t*>(s->gregs[RAX]);
+                EpilogueTail(0x465d90);
+                return true;
+            }
+        }
+        *reinterpret_cast<uint32_t*>(s->gregs[R14] + 124) = 3;
+        offset = 0x118542;
+    }
+
+    if (offset == 0x118542) {
+        // Case 3: start save operation (+0x123df0(1)) and move to state 4
+        s->gregs[RDI] = 1;
+        CallGuest(0x123df0, 0x11854c);
+        *reinterpret_cast<uint32_t*>(s->gregs[R14] + 124) = 4;
+        EpilogueRet();
+        return true;
+    }
+
+    // Case 7 (+0x118465): post-save confirmation cursor / button handling
+    auto DoCursorMove = [&]() {
+        s->gregs[RSI] = 2;
+        s->gregs[RDI] = s->gregs[R14];
+        CallGuest(0x118890, 0x11859b);
+        LoadXmm0F32(0x80273c);
+        s->gregs[RDI] = E.base + 0x8028c2;
+        EpilogueTail(0x67e620);
+    };
+    auto DoConfirm = [&]() {
+        s->gregs[RSI] = 3;
+        s->gregs[RDI] = s->gregs[R14];
+        CallGuest(0x118890, 0x1185fb);
+        LoadXmm0F32(0x80273c);
+        s->gregs[RDI] = E.base + 0x8028d6;
+        CallGuest(0x67e620, 0x11860f);
+        *reinterpret_cast<uint32_t*>(s->gregs[R14] + 124) = 8;
+        EpilogueRet();
+    };
+
+    s->gregs[RSI] = 3; s->gregs[RDX] = 3; s->gregs[RDI] = s->gregs[RBX];
+    CallGuest(0x1ef0e0, 0x118477);
+    if ((s->gregs[RAX] & 0xff) != 0) {
+        int32_t a = *reinterpret_cast<int32_t*>(s->gregs[R14] + 116);
+        *reinterpret_cast<int32_t*>(s->gregs[R14] + 116) = (a > 0) ? (a - 1) : 1;
+        DoCursorMove();
+        return true;
+    }
+    s->gregs[RSI] = 4; s->gregs[RDX] = 3; s->gregs[RDI] = s->gregs[RBX];
+    CallGuest(0x1ef0e0, 0x118578);
+    if ((s->gregs[RAX] & 0xff) != 0) {
+        int32_t a = *reinterpret_cast<int32_t*>(s->gregs[R14] + 116);
+        *reinterpret_cast<int32_t*>(s->gregs[R14] + 116) = (a <= 0) ? (a + 1) : 0;
+        DoCursorMove();
+        return true;
+    }
+    s->gregs[RSI] = 10; s->gregs[RDX] = 3; s->gregs[RDI] = s->gregs[RBX];
+    CallGuest(0x1eef40, 0x1185c5);
+    if ((s->gregs[RAX] & 0xff) != 0) {
+        DoConfirm();
+        return true;
+    }
+    s->gregs[RSI] = 9; s->gregs[RDX] = 3; s->gregs[RDI] = s->gregs[RBX];
+    CallGuest(0x1eef40, 0x1185db);
+    if ((s->gregs[RAX] & 0xff) == 0) {
+        EpilogueRet();
+        return true;
+    }
+    int32_t prev = *reinterpret_cast<int32_t*>(s->gregs[R14] + 116);
+    *reinterpret_cast<int32_t*>(s->gregs[R14] + 116) = 1;
+    if (prev == 0) {
+        DoCursorMove();
+        return true;
+    }
+    DoConfirm();
+    return true;
+}
+
 [[gnu::noinline]] void Slow(GuestState* s, uint64_t target, bool tail) {
     Thread* t = Current();
     for (unsigned hops = 0;; ++hops) {
@@ -565,6 +693,7 @@ bool IsUnitEntry(uint64_t offset) {
     }
     // An instruction boundary inside a function with granular entries (a computed jump the lifter could not resolve, a jump into the middle of a function).
     if (GranularEntry(s, target, t)) return;
+    if (target - E.base < E.size && DivaSaveSwitchFallback(s, target - E.base)) return;
     if (tail && target - E.base < E.text_end && !IsUnitEntry(target - E.base)) {
         // A jump (not a call) into the middle of a unit, which no unit starts: the case of a switch the tool did not resolve whose target lies
         // inside another case body.

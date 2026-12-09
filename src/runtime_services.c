@@ -219,15 +219,29 @@ DIALOG(msg,1) DIALOG(profile,3) DIALOG(commerce,4)
  * (dw_gui_loadsave, slots SAVEDATA%02u) then handles the files via runtime_savedata.c. ---- */
 typedef struct { size_t size; uint8_t reserved[36]; uint32_t magic; } SdlgBaseParam; /* 48 bytes */
 typedef struct {
+    int32_t userId, pad0;
+    const char *titleId;
+    const char (*dirName)[32];
+    uint32_t dirNameNum;
+    int32_t pad1;
+    const void *newItem;
+    uint32_t focusPos;
+    int32_t pad2;
+    const char *focusPosDirName;
+    uint32_t itemStyle;
+    uint8_t reserved[32];
+} SdlgItems;
+typedef struct { uint32_t msgType; int32_t pad; uint64_t value; uint8_t reserved[32]; } SdlgSysMsg;
+typedef struct {
     SdlgBaseParam base;   /* 0..47 */
     int32_t  size;        /* 48 */
     uint32_t mode;        /* 52: SaveDataDialogMode (1=LIST ... 5=PROGRESS_BAR) */
     uint32_t dispType;    /* 56: DialogType (1=SAVE 2=LOAD 3=DELETE) */
     int32_t  pad;         /* 60 */
     void *animParam;      /* 64 */
-    void *items;          /* 72 */
+    SdlgItems *items;     /* 72 */
     void *userMsgParam;   /* 80 */
-    void *sysMsgParam;    /* 88 */
+    SdlgSysMsg *sysMsgParam; /* 88 */
     void *errorCodeParam; /* 96: ErrorCodeParam* { u32 errorCode; ... } */
     void *progressBarParam;/*104 */
     void *userData;       /* 112: echoed back in GetResult */
@@ -262,18 +276,17 @@ static const char *savedlg_dir(void) {
 static void savedlg_path(const char *dir,const char *name,char *out,size_t n) {
     snprintf(out,n,"%s/%s",dir,name);
 }
+static void savedlg_root_dir(char *base, size_t basesz) {
+    const char *root_env=getenv("BB_SAVEDATA_DIR");
+    if (root_env && root_env[0]) snprintf(base,basesz,"%s",root_env);
+    else snprintf(base,basesz,"%s/savedata",runtime_file_user_dir());
+}
 /* Scan <user>/savedata/<uid>/<title>/SAVEDATA* for existing slot directory names.
- * Returns a comma-separated list into out (e.g. "SAVEDATA00,SAVEDATA01"). */
+ * Returns a semicolon-separated list into out (e.g. "SAVEDATA00;SAVEDATA01"). */
 static void savedlg_scan_slots(char *out,size_t outsz) {
     out[0]=0;
-    const char *root_env=getenv("BB_SAVEDATA_DIR");
     char base[900];
-    if (root_env && root_env[0]) snprintf(base,sizeof(base),"%s",root_env);
-    else {
-        const char *home=getenv("HOME");
-        if (!home || !home[0]) home="user";
-        snprintf(base,sizeof(base),"%s/user/savedata",home);
-    }
+    savedlg_root_dir(base,sizeof(base));
     /* savedata root layout: <root>/<uid>/<title>/<slot> ; walk two levels. */
     DIR *users=opendir(base);
     if (!users) return;
@@ -326,6 +339,41 @@ static int  sdlg_result_ready=0;   /* response consumed, result cached */
 static int  sdlg_cancelled=0;
 static unsigned long sdlg_open_ms=0; /* for timeout fallback */
 
+/* Read 1328-byte OrbisSaveDataParam for `slot` if present on disk. */
+static void savedlg_read_slot_param(const char *slot, void *out_param) {
+    if (!out_param) return;
+    memset(out_param, 0, 1328);
+    if (!slot || !slot[0]) return;
+    char base[900];
+    savedlg_root_dir(base, sizeof(base));
+    DIR *users = opendir(base);
+    if (!users) return;
+    struct dirent *ue;
+    int found = 0;
+    while (!found && (ue = readdir(users))) {
+        if (ue->d_name[0] == '.') continue;
+        char upath[1100];
+        snprintf(upath, sizeof(upath), "%s/%s", base, ue->d_name);
+        DIR *titles = opendir(upath);
+        if (!titles) continue;
+        struct dirent *te;
+        while (!found && (te = readdir(titles))) {
+            if (te->d_name[0] == '.') continue;
+            char ppath[1400];
+            snprintf(ppath, sizeof(ppath), "%s/%s/%s.sce_sys/param.bin", upath, te->d_name, slot);
+            FILE *pf = fopen(ppath, "rb");
+            if (pf) {
+                size_t got = fread(out_param, 1, 1328, pf);
+                (void)got;
+                fclose(pf);
+                found = 1;
+            }
+        }
+        closedir(titles);
+    }
+    closedir(users);
+}
+
 /* Consume a matching response if present. Returns 1 when the dialog just became
  * FINISHED. Safe to call repeatedly (idempotent once result_ready is set). */
 static int savedlg_pump(void) {
@@ -345,9 +393,17 @@ static int savedlg_pump(void) {
         while (*val==' ' || *val=='\t') val++;
         if (rseq==sdlg_seq && *val) {
             sdlg_cancelled=0;
-            if (!strcmp(val,"CANCEL")) sdlg_cancelled=1;
-            else if (!strcmp(val,"NEW")) snprintf(sdlg_chosen,sizeof(sdlg_chosen),"SAVEDATA00");
-            else if (strlen(val)<sizeof(sdlg_chosen)) snprintf(sdlg_chosen,sizeof(sdlg_chosen),"%s",val);
+            if (!strcmp(val,"CANCEL")) {
+                sdlg_cancelled=1;
+                sdlg_chosen[0]=0;
+            } else if (!strcmp(val,"NEW")) {
+                /* PS4 SaveDataDialog spec (shadPS4 savedatadialog_ui.cpp): selecting newItem
+                 * returns an EMPTY dirName ("") so the game knows to create a new slot (MODE_CREATE)
+                 * instead of trying to overwrite an existing slot with MODE_RDWR. */
+                sdlg_chosen[0]=0;
+            } else if (strlen(val)<sizeof(sdlg_chosen)) {
+                snprintf(sdlg_chosen,sizeof(sdlg_chosen),"%s",val);
+            }
             sdlg_result_ready=1;
             dialogs[2].status=3; /* FINISHED */
             printf("Runtime: SaveDataDialog selection seq=%lu -> [%s]%s (pump)\n",
@@ -371,6 +427,18 @@ static ABI int32_t save_open(const SdlgParam *p) {
     if (p) {
         sdlg_mode=p->mode; sdlg_disp=p->dispType;
         sdlg_userdata=p->userData;
+        const SdlgItems *it = p->items;
+        printf("Runtime: SaveDataDialog Open mode=%u disp=%u userData=%p items=%p (dirNum=%u first='%s' newItem=%p) sysMsg=%u\n",
+               sdlg_mode, sdlg_disp, sdlg_userdata, (const void*)it,
+               it ? it->dirNameNum : 0u,
+               (it && it->dirName && it->dirNameNum > 0) ? it->dirName[0] : "",
+               it ? it->newItem : NULL,
+               (sdlg_mode == 3 && p->sysMsgParam) ? p->sysMsgParam->msgType : 0u);
+        /* If the game itself specified a target slot in items->dirName[0] (e.g. non-LIST dialog or auto-save),
+         * adopt it when non-empty so non-interactive/auto responses match the game's requested slot. */
+        if (it && it->dirName && it->dirNameNum > 0 && it->dirName[0][0]) {
+            snprintf(sdlg_chosen, sizeof(sdlg_chosen), "%.31s", it->dirName[0]);
+        }
         /* ERROR_CODE (mode=4) carries the reason the game failed to load its
          * save. Log it so a report can tell a corrupt/empty save from a benign
          * informational dialog. */
@@ -386,12 +454,7 @@ static ABI int32_t save_open(const SdlgParam *p) {
 
     /* Only mode=1 (LIST) asks the player to pick a slot. The other modes are
      * purely informational and must NOT pop the slot picker:
-     *   2=USER_MSG, 3=SYSTEM_MSG, 4=ERROR_CODE, 5=PROGRESS_BAR.
-     * A save/load sequence is LIST -> PROGRESS_BAR(5) -> ERROR_CODE(4); the game
-     * only polls status and never calls GetResult for 5/4. Previously we popped
-     * a picker for all of them, forcing the player to click three times and
-     * sometimes hit CANCEL, which the game read as an aborted load -> menu.
-     * Auto-finish these with OK, keeping the slot selected in the LIST step. */
+     *   2=USER_MSG, 3=SYSTEM_MSG, 4=ERROR_CODE, 5=PROGRESS_BAR. */
     if (sdlg_mode != 1) {
         const char *d0=savedlg_dir();
         if (d0) {
@@ -399,6 +462,8 @@ static ABI int32_t save_open(const SdlgParam *p) {
             savedlg_path(d0,"response",stale,sizeof(stale));
             unlink(stale); /* ignore any late click from the previous dialog */
         }
+        /* SYSTEM_MSG NODATA (msgType == 1) on LOAD means no save exists; report OK/YES
+         * (or USER_CANCELED on <FW4.50, check what DIVA expects via trace). */
         sdlg_result_ready=1;
         dialogs[2].status=3; /* FINISHED */
         printf("Runtime: SaveDataDialog auto-finish info mode=%u (no picker; slot=%s)\n",
@@ -414,6 +479,15 @@ static ABI int32_t save_open(const SdlgParam *p) {
         unlink(resp); /* stale result from a previous dialog must not be reused */
         char slots[768];
         savedlg_scan_slots(slots,sizeof(slots));
+        /* On LOAD (disp=2) when zero save slots exist on disk, there is nothing to load:
+         * auto-cancel / finish immediately instead of forcing the player to pick a bogus NEW slot! */
+        if (sdlg_disp == 2 && !slots[0]) {
+            sdlg_cancelled = 1;
+            sdlg_result_ready = 1;
+            dialogs[2].status = 3;
+            printf("Runtime: SaveDataDialog LOAD with no existing slots -> auto USER_CANCELED\n");
+            return 0;
+        }
         unlink(req); /* drop any stale request the app did not consume */
         sdlg_seq++;
         FILE *f=fopen(req,"w");
@@ -426,6 +500,28 @@ static ABI int32_t save_open(const SdlgParam *p) {
             dialogs[2].status=2; /* RUNNING: wait for the app's selection */
             return 0;
         }
+    } else {
+        /* Headless / no dialog bridge:
+         * - LOAD (disp=2) with no slots -> USER_CANCELED
+         * - SAVE (disp=1) with no slots & newItem != NULL -> empty dirName ("") = newItem
+         * - Otherwise pick first existing slot */
+        char slots[768];
+        savedlg_scan_slots(slots, sizeof(slots));
+        if (sdlg_disp == 2 && !slots[0]) {
+            sdlg_cancelled = 1;
+            sdlg_chosen[0] = 0;
+        } else if (slots[0]) {
+            const char *semi = strchr(slots, ';');
+            size_t len = semi ? (size_t)(semi - slots) : strlen(slots);
+            if (len > 0 && len < sizeof(sdlg_chosen)) {
+                memcpy(sdlg_chosen, slots, len);
+                sdlg_chosen[len] = 0;
+            }
+        } else if (sdlg_disp == 1 && p && p->items && p->items->newItem) {
+            sdlg_chosen[0] = 0;
+        } else {
+            snprintf(sdlg_chosen, sizeof(sdlg_chosen), "SAVEDATA00");
+        }
     }
     return dialog_open(2); /* no bridge: legacy immediate completion */
 }
@@ -435,14 +531,31 @@ static ABI int32_t save_get_result(SdlgResult *r) {
     savedlg_pump();
     if (dialogs[2].status!=3) return (int32_t)0x80B80005; /* NOT_FINISHED */
     if (!r) return (int32_t)0x80B8000D;                     /* ARG_NULL */
-    memset(r,0,sizeof(*r));
-    r->mode=sdlg_mode ? sdlg_mode : 1;
-    r->result=0;    /* OK */
-    r->buttonId=sdlg_cancelled ? 2 : 1; /* NO on cancel, OK otherwise */
-    r->userData=sdlg_userdata; /* shadPS4 CopyTo echoes userData; games key off it */
-    if (r->dirName) memcpy(r->dirName,sdlg_chosen,strlen(sdlg_chosen)+1);
-    printf("Runtime: SaveDataDialog GetResult -> mode=%u disp=%u slot=%s (ui=%d ready=%d userData=%p)\n",
-           sdlg_mode,sdlg_disp,sdlg_chosen,sdlg_interactive,sdlg_result_ready,sdlg_userdata);
+    /* CRITICAL: r->dirName and r->param are caller-allocated buffer pointers (shadPS4 CopyTo)!
+     * Never memset(*r) over them! */
+    char *caller_dir = (char *)r->dirName;
+    void *caller_param = r->param;
+    r->mode = sdlg_mode ? sdlg_mode : 1;
+    r->pad = 0;
+    if (sdlg_cancelled) {
+        r->result = 1;   /* OrbisCommonDialogResult::USER_CANCELED */
+        r->buttonId = 0; /* OrbisSaveDataDialogButtonId::INVALID */
+        if (caller_dir) memset(caller_dir, 0, 32);
+    } else {
+        r->result = 0;   /* OrbisCommonDialogResult::OK */
+        r->buttonId = 1; /* OrbisSaveDataDialogButtonId::OK / YES */
+        if (caller_dir) {
+            memset(caller_dir, 0, 32);
+            snprintf(caller_dir, 32, "%s", sdlg_chosen);
+        }
+        if (caller_param) {
+            savedlg_read_slot_param(sdlg_chosen, caller_param);
+        }
+    }
+    r->userData = sdlg_userdata; /* shadPS4 CopyTo echoes userData; games key off it */
+    memset(r->reserved, 0, sizeof(r->reserved));
+    printf("Runtime: SaveDataDialog GetResult -> mode=%u disp=%u res=%u btn=%u slot='%s' (dirPtr=%p paramPtr=%p userData=%p)\n",
+           r->mode,sdlg_disp,r->result,r->buttonId,sdlg_chosen,(void*)caller_dir,caller_param,sdlg_userdata);
     return 0;
 }
 static ABI int32_t save_is_ready(void) {
