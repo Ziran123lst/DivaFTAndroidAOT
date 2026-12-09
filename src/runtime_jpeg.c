@@ -382,9 +382,11 @@ static void resolve_screenshot_dir(char *out, size_t outsz) {
         snprintf(out, outsz, "%s", env);
         return;
     }
-    /* Allow user-configured custom screenshot folder via bbport.ini: screenshot_dir=/path/to/dir */
-    FILE *ini = fopen("bbport.ini", "r");
-    if (ini) {
+    /* Allow user-configured custom screenshot folder via diva-paths.ini or bbport.ini */
+    const char *ini_files[2] = {"diva-paths.ini", "bbport.ini"};
+    for (int k = 0; k < 2; ++k) {
+        FILE *ini = fopen(ini_files[k], "r");
+        if (!ini) continue;
         char line[1024];
         while (fgets(line, sizeof(line), ini)) {
             if (!strncmp(line, "screenshot_dir=", 15)) {

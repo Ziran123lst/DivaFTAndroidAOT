@@ -109,22 +109,27 @@ void DataBase::Open() {
     if (const char* env_cache_dir = std::getenv("BB_SHADER_CACHE_DIR");
         env_cache_dir && env_cache_dir[0] != '\0') {
         custom_cache_str = env_cache_dir;
-    } else if (FILE* f = std::fopen("bbport.ini", "r")) {
-        char line[512];
-        while (std::fgets(line, sizeof(line), f)) {
-            if (std::strncmp(line, "shader_cache_dir=", 17) == 0) {
-                char* v = line + 17;
-                size_t len = std::strlen(v);
-                while (len > 0 && (v[len - 1] == '\n' || v[len - 1] == '\r' || v[len - 1] == ' ')) {
-                    v[--len] = '\0';
+    } else {
+        for (const char* ini_name : {"diva-paths.ini", "bbport.ini"}) {
+            if (FILE* f = std::fopen(ini_name, "r")) {
+                char line[512];
+                while (std::fgets(line, sizeof(line), f)) {
+                    if (std::strncmp(line, "shader_cache_dir=", 17) == 0) {
+                        char* v = line + 17;
+                        size_t len = std::strlen(v);
+                        while (len > 0 && (v[len - 1] == '\n' || v[len - 1] == '\r' || v[len - 1] == ' ')) {
+                            v[--len] = '\0';
+                        }
+                        if (len > 0) {
+                            custom_cache_str = v;
+                        }
+                        break;
+                    }
                 }
-                if (len > 0) {
-                    custom_cache_str = v;
-                }
-                break;
+                std::fclose(f);
             }
+            if (!custom_cache_str.empty()) break;
         }
-        std::fclose(f);
     }
     const bool use_custom_dir = !custom_cache_str.empty();
     use_zip_archive = EmulatorSettings.IsPipelineCacheArchived();
