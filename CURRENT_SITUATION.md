@@ -1,6 +1,6 @@
 # 当前状态（Current Situation）
 
-> 更新时间：2026-12-09 · 当前最新稳定版本：**v21.0-MikuUI-ShaderCache**（[`releases/DIVA-Launcher-v21-MikuUI-ShaderCache.apk`](releases/DIVA-Launcher-v21-MikuUI-ShaderCache.apk)）
+> 更新时间：2026-12-09 · 当前最新稳定版本：**v22.0-SysmemPerf**（[`releases/DIVA-Launcher-v22-SysmemPerf.apk`](releases/DIVA-Launcher-v22-SysmemPerf.apk)）
 
 ---
 

@@ -6,19 +6,18 @@
 
 [![Android](https://img.shields.io/badge/Android-9%2B-3ddc84?logo=android&logoColor=white)](https://www.android.com/)
 [![Arch](https://img.shields.io/badge/Arch-ARM64-8b1e1e)](https://en.wikipedia.org/wiki/AArch64)
-[![Release](https://img.shields.io/badge/Release-v21.0--MikuUI--ShaderCache-0969da)](https://github.com/Ziran123lst/DivaFTAndroidAOT/releases)
+[![Release](https://img.shields.io/badge/Release-v22.0--SysmemPerf-0969da)](https://github.com/Ziran123lst/DivaFTAndroidAOT/releases)
 [![License](https://img.shields.io/badge/license-GPL--2.0--or--later-blue)](LICENSE)
 
 </div>
 
 > **这是什么**：本项目是**原生 AOT 移植，而非传统模拟器**。游戏主体 x86-64 代码经静态重编译为 ARM64 原生指令（`libbbaot.so`），GPU 命令与 GCN 着色器由 shadPS4 Vulkan 后端直接翻译执行，音频由原生移植的 `libSceNgs2` DSP + 128-filter HE-VAG 解码器输出。**需要用户自备正版游戏文件**。
 >
-> **当前实测状态（v21.0，骁龙 / Adreno Turnip，全程 100% 原生 ARM64 零翻译，100% 原生 2048×2048 阴影）**：
-> - **全新初音主题暗黑玻璃态启动器 UI**：卡片式仪表盘、初音青 `#39C5BB` 渐变启动栏、状态胶囊（存储权限 / 地区码 / 着色器缓存计数）、720p/900p/1080p 三档分辨率胶囊切换、`BB_DRAW_PIPE=1` 默认开启、GSR2 开关、可折叠暗色终端日志。
-> - **外置着色器缓存读取 + 内置 468 文件预热缓存**：`libbbgpu.so` 新增 `BB_SHADER_CACHE_DIR`（支持外部目录与 `.zip` 归档），APK 内置 468 个预编译管线与 1.26 MB Turnip `driver.vkcache` 并在首次启动自动释放，实测 **146 条管线 16 ms 秒级预热**；启动器支持一键导入/切换外置着色器缓存目录与一键导出分享 ZIP。
-> - **多地区版本识别 & 外置地区 AOT 加载**：自动解析 `sce_sys/param.sfo` 识别 `CUSA08053` 等 PS4 地区码；支持在启动器中选择外置地区 AOT 目录（`libbbaot.so` + `boot-linked.bin` + `content.bin`），跨区版本无需重打包 APK。
-> - **3D 性能与稳定性**：GPU 命令线程（`nice -8`）与 DrawRec 录制线程（`nice -6`）自动绑定大核/超大核；默认关闭 DIVA 无需的 GPU Readbacks（`GPU ticks` 阻塞 `31.4% → 0.2%`）；240 Hz 无锁 Vblank；**1080p 原生 + 100% 原生 2048×2048 阴影**下 *Weekender Girl* 3D PV 达到 **`59.4–60.0 FPS`**。
-> - **音频与存档**：修复 Slide 音效矩阵丢失与单声道增益过大问题，新增平滑增益斜坡、软削波限幅器与 8 KiB FIFO 消除小爆音；完整新建/读档/曲终自动存档与悬浮 UI；支持 PV 截图导出与自定义加载界面截图文件夹。
+> **当前实测状态（v22.0，骁龙 / Adreno Turnip，全程 100% 原生 ARM64 零翻译，100% 原生 2048×2048 阴影）**：
+> - **Adreno Turnip `TU_DEBUG=sysmem` 即时模式直写优化**：针对 DIVA 每帧 ~20 个 `LOAD+STORE` 渲染通道在 TBDR 瓦片模式反复回写的瓶颈，在加载 Turnip 驱动前默认启用 `TU_DEBUG=sysmem`（支持环境变量覆盖）；叠加大核自动绑核（`GpuComm nice -8`、`DrawRec nice -6`）、关闭 DIVA 无需的 GPU Readbacks（`GPU ticks` 阻塞 `31.4% → 0.2%`）与 240 Hz 无锁 Vblank，**原生 1080p + 100% 原生 2048×2048 阴影**下 *Weekender Girl* 3D PV 全程稳定 **`59.8–60.0 FPS`**（`median 16.65–16.67 ms`，`p99 20.35–22.92 ms`，GPU 空闲余量提升至 `14.5%–16.6%`）。
+> - **保留原版完整启动器 UI 与有效分辨率/升采样控制**：完整保留原版 `PerfOption`（支持 540p/720p/1080p 与 GSR2/FSR3 升采样切换），无任何分辨率切换失效或性能回退。
+> - **着色器缓存持久化 + 外置缓存读取**：Turnip `driver.vkcache` 持久化预热仅 **`16–25 ms`**；支持通过 `BB_SHADER_CACHE_DIR` 或 `bbport.ini` 的 `shader_cache_dir=<目录或.zip>` 直接加载外置着色器缓存。
+> - **音频与存档**：修复 Slide 音效矩阵丢失与单声道增益过大问题，新增平滑增益斜坡、软削波限幅器与 8 KiB FIFO 消除小爆音；完整新建/读档/曲终自动存档与悬浮 UI；支持 PV 截图导出与自定义加载界面截图文件夹（`bbport.ini: screenshot_dir=`）。
 
 ---
 
@@ -54,7 +53,7 @@
 
 ## 快速开始
 
-1. **下载并安装最新 APK**：前往 [Releases](https://github.com/Ziran123lst/DivaFTAndroidAOT/releases) 或 [`releases/DIVA-Launcher-v21-MikuUI-ShaderCache.apk`](releases/DIVA-Launcher-v21-MikuUI-ShaderCache.apk) 下载安装（使用同一调试密钥签名，支持直接覆盖升级）。
+1. **下载并安装最新 APK**：前往 [Releases](https://github.com/Ziran123lst/DivaFTAndroidAOT/releases) 或 [`releases/DIVA-Launcher-v22-SysmemPerf.apk`](releases/DIVA-Launcher-v22-SysmemPerf.apk) 下载安装（使用同一调试密钥签名，支持直接覆盖升级）。
 2. **自定义加载界面截图文件夹（可选）**：
    - 默认读取 `/storage/emulated/0/Pictures/DIVA/`（PV 鉴赏模式按三角形键导出的截图也会自动存入此目录）。
    - 如需指定自己的图片文件夹，只需在数据目录下的 `bbport.ini` 中加入一行：`screenshot_dir=/storage/emulated/0/你的文件夹路径`，放入 `.jpg` / `.jpeg` / `.png` 即可在 PV 与节奏游戏加载界面中展示。
@@ -66,11 +65,12 @@
 
 ---
 
-## 版本演进（v11 – v21）
+## 版本演进（v11 – v22）
 
 | 版本 | 核心里程碑 |
 |---|---|
-| **v21.0-MikuUI-ShaderCache** | 全新初音主题暗黑玻璃态卡片启动器 UI（720p/900p/1080p 胶囊切换、默认开启 `BB_DRAW_PIPE=1`、GSR2 开关、可折叠终端日志）；`libbbgpu.so` 支持 `BB_SHADER_CACHE_DIR` 读取外置着色器缓存目录与 `.zip`，APK 内置 468 文件预热缓存 + `driver.vkcache`（首启 **16 ms** 预热 146 管线）并支持 UI 一键导入/导出备份；新增 PS4 `param.sfo` 地区码自动识别与外置多地区 AOT 包加载。 |
+| **v22.0-SysmemPerf** | 复原原版启动器 UI 与全部有效分辨率/GSR2 升采样设置；在加载 Turnip 驱动前默认启用 `TU_DEBUG=sysmem` 跳过 Adreno 多 Pass GMEM 反复回写开销，**1080p 原生 + 100% 原生 2048×2048 阴影**下 *Weekender Girl* 3D PV 稳定 **`59.8–60.0 FPS`**（GPU 空闲余量提升至 `14.5%–16.6%`）；支持 `bbport.ini: shader_cache_dir=` / `BB_SHADER_CACHE_DIR` 加载外置着色器缓存。 |
+| **v21.0-MikuUI-ShaderCache** | 实验性新版 UI 与外置着色器缓存归档支持（v22 保留外置缓存引擎能力并复原原版 UI）。 |
 | **v20.0-PerfAudio** | GPU 命令线程（`nice -8`）与 DrawRec 录制线程（`nice -6`）自动绑定骁龙大核/超大核消除 70–84 ms 突然掉帧；关闭 DIVA 无需的 GPU Readbacks（`GPU ticks` 阻塞 `31.4% → 0.2%`）；APK 默认 60 Hz Vblank 自动升级为 240 Hz 无锁呈现；DrawPrep 调整为 3 线程（命中率 `26% → 94.5%`）；原生 1080p + 原生 2048×2048 阴影下 *Weekender Girl* 达到 **59.4–60.0 FPS**。修复 NGS2 矩阵丢弃与单声道增益导致 Slide 音效过大问题，新增增益平滑斜坡、软削波限幅器与 8 KiB Audio FIFO 消除音乐小爆音。 |
 | **v19.0-CustomLoadScreen-FullO3** | 完整实现 `libSceContentSearch`（支持默认 `/storage/emulated/0/Pictures/DIVA/` 或 `bbport.ini` 的 `screenshot_dir=...` 自定义文件夹读取 JPG/PNG 用于加载界面）；`libbbcpu.so`、`libbbgpu.so`、`libbbprobe.so` 全栈 `-O3 -march=armv8.1-a` 原生编译，管线预热降至 `25 ms`。 |
 | **v18.0-NativeO3-ShotFix** | 修复 PV 截图纯黑（新增 `bbgpu_capture_frame_rgba` 实时抓取 Vulkan 呈现帧）；`libbbgpu.so` 升级全量 `-O3` 并修复 Android zram 纹理驱逐抖动。 |

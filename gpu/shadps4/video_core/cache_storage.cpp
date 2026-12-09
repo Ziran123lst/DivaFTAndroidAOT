@@ -105,11 +105,31 @@ void DataBase::Open() {
 #else
     const std::string cache_name = std::string{game_info.GameSerial()} + "-arm64";
 #endif
-    const char* env_cache_dir = std::getenv("BB_SHADER_CACHE_DIR");
-    const bool use_custom_dir = env_cache_dir && env_cache_dir[0] != '\0';
+    std::string custom_cache_str;
+    if (const char* env_cache_dir = std::getenv("BB_SHADER_CACHE_DIR");
+        env_cache_dir && env_cache_dir[0] != '\0') {
+        custom_cache_str = env_cache_dir;
+    } else if (FILE* f = std::fopen("bbport.ini", "r")) {
+        char line[512];
+        while (std::fgets(line, sizeof(line), f)) {
+            if (std::strncmp(line, "shader_cache_dir=", 17) == 0) {
+                char* v = line + 17;
+                size_t len = std::strlen(v);
+                while (len > 0 && (v[len - 1] == '\n' || v[len - 1] == '\r' || v[len - 1] == ' ')) {
+                    v[--len] = '\0';
+                }
+                if (len > 0) {
+                    custom_cache_str = v;
+                }
+                break;
+            }
+        }
+        std::fclose(f);
+    }
+    const bool use_custom_dir = !custom_cache_str.empty();
     use_zip_archive = EmulatorSettings.IsPipelineCacheArchived();
     if (use_custom_dir) {
-        const std::filesystem::path custom{env_cache_dir};
+        const std::filesystem::path custom{custom_cache_str};
         if (custom.extension() == ".zip" && std::filesystem::is_regular_file(custom)) {
             use_zip_archive = true;
             cache_path = custom;

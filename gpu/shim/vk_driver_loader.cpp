@@ -189,6 +189,15 @@ BbVkGetInstanceProcAddr Load() {
         std::fprintf(stderr, "Vulkan: no system loader (%s)\n", dlerror());
         return nullptr;
     }
+    if (std::strstr(driver, "freedreno") || std::strstr(driver, "turnip")) {
+        // Adreno TBDR autotuner vs IMR console render passes: DIVA FT submits ~20 LOAD+STORE
+        // passes per frame where GMEM tile binning costs ~32% FPS. Direct sysmem (with UBWC)
+        // skips GMEM round-trips and unlocks 59.8-60.0 FPS at native 1080p. Override via TU_DEBUG.
+        if (!std::getenv("TU_DEBUG")) {
+            setenv("TU_DEBUG", "sysmem", 0);
+            std::fprintf(stderr, "Vulkan: Turnip default TU_DEBUG=sysmem (override via TU_DEBUG)\n");
+        }
+    }
     void* lib = dlopen(driver, RTLD_NOW | RTLD_LOCAL);
     if (!lib) {
         std::fprintf(stderr, "Vulkan: cannot load driver %s: %s\n", driver, dlerror());
