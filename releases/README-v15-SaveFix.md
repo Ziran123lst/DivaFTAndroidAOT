@@ -1,7 +1,7 @@
 # DIVA-Launcher v15.0 — SaveFix（存档读写与曲后存档闪退完整修复）
 
 - **安装包**：`DIVA-Launcher-v15-SaveFix.apk`（31 MB，APK v2+v3 签名校验通过）
-- **SHA-256**：`abaf7aac8fe89ebaf0881ab534c8c2f523f380f69fd70f1562a90a2219f77fd0`
+- **SHA-256**：`5e32f8b567d0f5ce95abc452b88c0440f83d8d622be20f703c607008e03e0614`
 
 ## 本次修复内容
 

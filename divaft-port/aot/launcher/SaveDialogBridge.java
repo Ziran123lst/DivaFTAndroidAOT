@@ -1,8 +1,6 @@
 package com.divaft.launcher;
 
 import android.app.Activity;
-import android.app.Dialog;
-import android.content.DialogInterface;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.os.Handler;
@@ -25,17 +23,14 @@ import java.io.FileWriter;
 import java.util.ArrayList;
 
 /**
- * Hand-written save-data GUI (no system AlertDialog). Mirrors shadPS4's SaveDataDialog
- * slot picker: the native runtime posts a `request` in {@link #bridgeDir} and blocks in
- * GetResult; this class shows a custom on-screen manager, writes `response`, and the
- * native side fills OrbisSaveDataDialogResult.
+ * In-window overlay SaveDataDialog UI attached directly to DisplayActivity's
+ * android.R.id.content ViewGroup (no separate Dialog window, so it never steals
+ * focus, never triggers DisplayActivity.onPause(), and always renders above
+ * SurfaceView + VirtualPad).
  *
  * Wire format (plain text):
- *   request  : "MODE DISPTYPE SEQ SLOT;SLOT;...\n"   MODE 1=LIST, DISP 1=SAVE 2=LOAD 3=DELETE
+ *   request  : "<SEQ> <MODE> <DISPTYPE> [SLOT;SLOT;...]\n"   MODE 1=LIST, DISP 1=SAVE 2=LOAD 3=DELETE
  *   response : "<SEQ> SLOTNAME" | "<SEQ> NEW" | "<SEQ> CANCEL"
- *
- * The request file is DELETED as soon as it is consumed, and responses carry the SEQ
- * of the request they answer. This prevents an already-handled dialog from popping again.
  */
 final class SaveDialogBridge {
     private static final String TAG = "DivaSaveDlg";
@@ -44,8 +39,8 @@ final class SaveDialogBridge {
     private static Thread worker;
     private static Activity activity;
     private static final Handler ui = new Handler(Looper.getMainLooper());
-    private static Dialog dialog;
-    private static volatile long lastSeq = -1;   // consumed request sequence
+    private static View overlayView;
+    private static volatile long lastSeq = -1;
 
     static File initDir(Activity ctx) {
         bridgeDir = new File(ctx.getFilesDir(), "savedlg");
@@ -66,21 +61,22 @@ final class SaveDialogBridge {
             @Override public void run() {
                 while (running) {
                     try {
-                        File req = new File(bridgeDir, "request");
-                        if (req.exists() && req.length() > 0) {
-                            String raw = readAll(req);
-                            // Consume immediately: delete BEFORE showing so it can never re-trigger.
-                            req.delete();
-                            if (raw != null && raw.trim().length() > 0) {
-                                Log.i(TAG, "request: " + raw.trim());
-                                final String line = raw.trim();
-                                ui.post(new Runnable() { @Override public void run() { showManager(line); } });
+                        if (bridgeDir != null) {
+                            File req = new File(bridgeDir, "request");
+                            if (req.exists() && req.length() > 0) {
+                                String raw = readAll(req);
+                                req.delete();
+                                if (raw != null && raw.trim().length() > 0) {
+                                    Log.i(TAG, "request: " + raw.trim());
+                                    final String line = raw.trim();
+                                    ui.post(new Runnable() { @Override public void run() { showManager(line); } });
+                                }
                             }
                         }
                     } catch (Throwable t) {
                         Log.w(TAG, "poll: " + t);
                     }
-                    try { Thread.sleep(200); } catch (InterruptedException e) { break; }
+                    try { Thread.sleep(150); } catch (InterruptedException e) { break; }
                 }
             }
         }, "save-dlg-bridge");
@@ -117,7 +113,9 @@ final class SaveDialogBridge {
             Log.i(TAG, "response=" + seq + " " + value);
         } catch (Exception e) {
             Log.w(TAG, "writeResponse: " + e);
-            Toast.makeText(activity, "存档响应写入失败: " + e.getMessage(), Toast.LENGTH_LONG).show();
+            if (activity != null) {
+                Toast.makeText(activity, "存档响应写入失败: " + e.getMessage(), Toast.LENGTH_LONG).show();
+            }
         }
     }
 
@@ -125,10 +123,33 @@ final class SaveDialogBridge {
         return Math.round(v * (activity != null ? activity.getResources().getDisplayMetrics().density : 1f));
     }
 
-    /** Fully hand-drawn save manager, built from views rather than a system dialog. */
+    /** Synchronously remove any existing overlay on the UI thread. */
+    private static void dismissNow() {
+        if (overlayView != null) {
+            try {
+                if (overlayView.getParent() instanceof ViewGroup) {
+                    ((ViewGroup) overlayView.getParent()).removeView(overlayView);
+                }
+            } catch (Exception ignore) {}
+            overlayView = null;
+        }
+    }
+
+    private static void dismiss() {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            dismissNow();
+        } else {
+            ui.post(new Runnable() {
+                @Override public void run() { dismissNow(); }
+            });
+        }
+    }
+
+    /** Build and attach a centered Miku-themed SaveData manager card directly onto DisplayActivity. */
     private static void showManager(String request) {
         if (activity == null || activity.isFinishing()) return;
-        dismiss();
+        dismissNow(); // Synchronous! Never queue an async dismiss that would kill the new view.
+
         String[] p = request.split("\\s+");
         long seq = -1;
         int mode = 1, disp = 1;
@@ -141,15 +162,37 @@ final class SaveDialogBridge {
 
         final long fseq = seq;
         final ArrayList<String> existing = new ArrayList<String>();
-        if (slots.length() > 0) for (String s : slots.split(";")) if (s.length() > 0) existing.add(s);
-        String action = disp == 2 ? "读取" : (disp == 3 ? "删除" : "保存");
-        String title = "存档管理 · " + action;
+        if (slots.length() > 0) {
+            for (String s : slots.split(";")) {
+                if (s.length() > 0) existing.add(s);
+            }
+        }
 
-        // Root panel, vertically stacked.
-        LinearLayout root = new LinearLayout(activity);
-        root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(0xFF101820);
-        root.setPadding(dp(24), dp(20), dp(24), dp(20));
+        String action = disp == 2 ? "读取存档" : (disp == 3 ? "删除存档" : "保存存档");
+        String title = "Project DIVA · " + action;
+        String subtitle = disp == 2
+                ? "请选择要读取的存档槽位"
+                : (disp == 3 ? "请选择要删除的存档槽位" : "选择已有存档覆盖，或新建一个存档槽位");
+
+        // Fullscreen dimmed backdrop that absorbs touches so VirtualPad underneath isn't pressed.
+        FrameLayout backdrop = new FrameLayout(activity);
+        backdrop.setBackgroundColor(0xCC070D14);
+        backdrop.setClickable(true);
+        backdrop.setFocusable(true);
+
+        // Centered card container.
+        LinearLayout card = new LinearLayout(activity);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackgroundColor(0xFF131D29);
+        card.setPadding(dp(22), dp(18), dp(22), dp(18));
+
+        // Top Miku-teal accent bar.
+        View accent = new View(activity);
+        accent.setBackgroundColor(0xFF39C5BB);
+        LinearLayout.LayoutParams ap = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(4));
+        ap.bottomMargin = dp(14);
+        card.addView(accent, ap);
 
         TextView head = new TextView(activity);
         head.setText(title);
@@ -157,61 +200,82 @@ final class SaveDialogBridge {
         head.setTextSize(20);
         head.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         head.setGravity(Gravity.CENTER);
-        head.setPadding(0, 0, 0, dp(16));
-        root.addView(head);
+        head.setPadding(0, 0, 0, dp(6));
+        card.addView(head);
 
         TextView hint = new TextView(activity);
-        hint.setText("选择一个存档槽位继续");
-        hint.setTextColor(0xFF9FB3C8);
+        hint.setText(subtitle);
+        hint.setTextColor(0xFF9FB6C8);
         hint.setTextSize(13);
         hint.setGravity(Gravity.CENTER);
         hint.setPadding(0, 0, 0, dp(14));
-        root.addView(hint);
+        card.addView(hint);
 
-        // Scrollable slot list — each row is a hand-built button.
+        // Scrollable slot list.
         ScrollView scroll = new ScrollView(activity);
         LinearLayout list = new LinearLayout(activity);
         list.setOrientation(LinearLayout.VERTICAL);
 
-        if (disp == 1) addSlotButton(list, "新建存档", seq, "NEW", true);
-        for (String s : existing) addSlotButton(list, "存档 " + s, seq, s, false);
+        if (disp == 1) {
+            addSlotButton(list, "＋ 新建存档（自动分配槽位）", fseq, "NEW", true);
+        }
+        for (String s : existing) {
+            addSlotButton(list, "存档槽位 · " + s, fseq, s, false);
+        }
         if (existing.isEmpty()) {
             TextView empty = new TextView(activity);
-            empty.setText("（当前没有存档）");
-            empty.setTextColor(0xFF6B7C8C);
+            empty.setText("（当前目录下还没有已有存档）");
+            empty.setTextColor(0xFF758B9E);
             empty.setTextSize(13);
             empty.setGravity(Gravity.CENTER);
-            empty.setPadding(0, dp(20), 0, dp(20));
+            empty.setPadding(0, dp(18), 0, dp(18));
             list.addView(empty);
         }
-        scroll.addView(list, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT));
-        root.addView(scroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
+        scroll.addView(list, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        LinearLayout.LayoutParams sp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+        card.addView(scroll, sp);
+
+        // Cancel button.
         Button cancel = new Button(activity);
         cancel.setText("取消");
         cancel.setTextColor(Color.WHITE);
-        cancel.setBackgroundColor(0xFF7A2E2E);
+        cancel.setTextSize(15);
+        cancel.setBackgroundColor(0xFF7A2E38);
+        cancel.setAllCaps(false);
+        cancel.setPadding(dp(12), dp(12), dp(12), dp(12));
         cancel.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 writeResponse(fseq, "CANCEL");
-                Toast.makeText(activity, "已取消", Toast.LENGTH_SHORT).show();
-                dismiss();
+                Toast.makeText(activity, "已取消存档操作", Toast.LENGTH_SHORT).show();
+                dismissNow();
             }
         });
         LinearLayout.LayoutParams bp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        bp.topMargin = dp(14);
-        root.addView(cancel, bp);
+        bp.topMargin = dp(12);
+        card.addView(cancel, bp);
 
-        dialog = new Dialog(activity, android.R.style.Theme_Translucent_NoTitleBar_Fullscreen);
-        dialog.setContentView(root);
-        dialog.setCancelable(false);
-        dialog.setOnDismissListener(new DialogInterface.OnDismissListener() {
-            @Override public void onDismiss(DialogInterface d) { dialog = null; }
-        });
-        try { dialog.show(); }
-        catch (Throwable t) { Log.w(TAG, "show: " + t); }
+        // Constrain card width nicely on landscape phones (~460dp wide, max height with margins).
+        FrameLayout.LayoutParams cardLp = new FrameLayout.LayoutParams(
+                dp(460), ViewGroup.LayoutParams.MATCH_PARENT);
+        cardLp.gravity = Gravity.CENTER;
+        cardLp.topMargin = dp(20);
+        cardLp.bottomMargin = dp(20);
+        backdrop.addView(card, cardLp);
+
+        View content = activity.findViewById(android.R.id.content);
+        if (content instanceof ViewGroup) {
+            ((ViewGroup) content).addView(backdrop, new ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            backdrop.bringToFront();
+            overlayView = backdrop;
+            Log.i(TAG, "overlay shown seq=" + fseq + " mode=" + mode + " disp=" + disp + " slots=" + existing.size());
+        } else {
+            Log.w(TAG, "android.R.id.content is not a ViewGroup: " + content);
+        }
     }
 
     private static void addSlotButton(LinearLayout list, String label, final long seq,
@@ -220,8 +284,10 @@ final class SaveDialogBridge {
         b.setText(label);
         b.setTextColor(Color.WHITE);
         b.setTextSize(16);
-        b.setBackgroundColor(isNew ? 0xFF2E6B4F : 0xFF2E4A6B);
+        b.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        b.setBackgroundColor(isNew ? 0xFF1F7A72 : 0xFF24435C);
         b.setAllCaps(false);
+        b.setPadding(dp(14), dp(14), dp(14), dp(14));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.bottomMargin = dp(10);
@@ -230,21 +296,11 @@ final class SaveDialogBridge {
             @Override public void onClick(View v) {
                 writeResponse(seq, value);
                 Toast.makeText(activity, "已选择: " + labelOf(value), Toast.LENGTH_SHORT).show();
-                dismiss();
+                dismissNow();
             }
         });
         list.addView(b);
     }
 
     private static String labelOf(String v) { return "NEW".equals(v) ? "新建存档" : v; }
-
-    private static void dismiss() {
-        ui.post(new Runnable() {
-            @Override public void run() {
-                try { if (dialog != null && dialog.isShowing()) dialog.dismiss(); }
-                catch (Exception ignore) {}
-                dialog = null;
-            }
-        });
-    }
 }
