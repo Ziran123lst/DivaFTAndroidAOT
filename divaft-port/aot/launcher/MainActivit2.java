@@ -34,6 +34,13 @@ public class MainActivit2 extends MainActivity {
     private String shotDir;
 
     @Override
+    public SharedPreferences getPreferences(int mode) {
+        // Share the exact same preferences file as the original MainActivity so upgrading
+        // preserves the user's game folder, data folder, and all PerfOption settings.
+        return getSharedPreferences("MainActivity", mode);
+    }
+
+    @Override
     protected void onCreate(Bundle b) {
         super.onCreate(b);
         SharedPreferences prefs = getPreferences(MODE_PRIVATE);
