@@ -555,7 +555,7 @@ static size_t StreamBufferSize() {
     const char* env = std::getenv("BB_STREAM_BUFFER_MB");
     const u64 mb = env ? std::strtoull(env, nullptr, 10) : 0;
 #ifdef __ANDROID__
-    return (mb ? mb : 32ull) << 20;
+    return (mb ? mb : 64ull) << 20;
 #else
     return (mb ? mb : 128ull) << 20;
 #endif

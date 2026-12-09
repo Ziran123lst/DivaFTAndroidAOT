@@ -5,6 +5,7 @@
 #include "common/io_file.h"
 #include "common/polyfill_thread.h"
 #include "common/thread.h"
+#include "bbport_threads.h"
 #include "core/emulator_settings.h"
 
 #include "video_core/cache_storage.h"
@@ -37,6 +38,7 @@ namespace Storage {
 
 void ProcessIO(const std::stop_token& stoken) {
     Common::SetCurrentThreadName("shadPS4:PipelineCacheIO");
+    BbThreads::MakeBackground();
 
     while (!stoken.stop_requested()) {
         {

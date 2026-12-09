@@ -410,6 +410,15 @@ static void PrintMemory() {
 /// Vulkan images, arena residency (VRAM/arena blocks), staging pool, direct memory chunks, and the
 /// kernel's own count for the process (/proc/self/smaps_rollup: one small file, no per-mapping walk).
 static void PrintMemorySplit() {
+    // Reading /proc/self/maps + /proc/self/smaps_rollup walks all VMAs & page tables under
+    // kernel mmap_lock (~55-67 ms stall on Android 1.5 GB process every 10s). Opt-in only!
+    static const bool enabled = [] {
+        const char* env = std::getenv("BB_MEM_SPLIT");
+        return env && env[0] == '1';
+    }();
+    if (!enabled) {
+        return;
+    }
     using Clock = std::chrono::steady_clock;
     static Clock::time_point last{};
     const auto now = Clock::now();

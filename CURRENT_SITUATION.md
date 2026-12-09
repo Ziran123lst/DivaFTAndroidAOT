@@ -1,6 +1,6 @@
 # 当前状态（Current Situation）
 
-> 更新时间：2026-12-09 · 当前最新稳定版本：**v22.0-SysmemPerf**（[`releases/DIVA-Launcher-v22-SysmemPerf.apk`](releases/DIVA-Launcher-v22-SysmemPerf.apk)）
+> 更新时间：2026-12-09 · 当前最新稳定版本：**v23.0-ZeroStutter**（[`releases/DIVA-Launcher-v23-ZeroStutter.apk`](releases/DIVA-Launcher-v23-ZeroStutter.apk)）
 
 ---
 
