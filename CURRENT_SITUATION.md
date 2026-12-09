@@ -1,6 +1,6 @@
 # 当前状态（Current Situation）
 
-> 更新时间：2026-12-09 · 当前最新稳定版本：**v20.0-PerfAudio**（[`releases/DIVA-Launcher-v20-PerfAudio.apk`](releases/DIVA-Launcher-v20-PerfAudio.apk)）
+> 更新时间：2026-12-09 · 当前最新稳定版本：**v21.0-MikuUI-ShaderCache**（[`releases/DIVA-Launcher-v21-MikuUI-ShaderCache.apk`](releases/DIVA-Launcher-v21-MikuUI-ShaderCache.apk)）
 
 ---
 

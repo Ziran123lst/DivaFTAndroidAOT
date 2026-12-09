@@ -29,6 +29,7 @@ std::mutex m_request{};
 
 mz_zip_archive zip_ar{};
 bool ar_is_read_only{true};
+bool use_zip_archive{false};
 
 } // namespace
 
@@ -104,11 +105,30 @@ void DataBase::Open() {
 #else
     const std::string cache_name = std::string{game_info.GameSerial()} + "-arm64";
 #endif
-    if (EmulatorSettings.IsPipelineCacheArchived()) {
+    const char* env_cache_dir = std::getenv("BB_SHADER_CACHE_DIR");
+    const bool use_custom_dir = env_cache_dir && env_cache_dir[0] != '\0';
+    use_zip_archive = EmulatorSettings.IsPipelineCacheArchived();
+    if (use_custom_dir) {
+        const std::filesystem::path custom{env_cache_dir};
+        if (custom.extension() == ".zip" && std::filesystem::is_regular_file(custom)) {
+            use_zip_archive = true;
+            cache_path = custom;
+        } else if (std::filesystem::is_directory(custom / cache_name)) {
+            cache_path = custom / cache_name;
+            use_zip_archive = false;
+        } else {
+            cache_path = custom;
+            use_zip_archive = false;
+        }
+    }
+
+    if (use_zip_archive) {
         mz_zip_zero_struct(&zip_ar);
 
-        cache_path = GetUserPath(PathType::CacheDir) /
-                     std::filesystem::path{cache_name}.replace_extension(".zip");
+        if (cache_path.empty()) {
+            cache_path = GetUserPath(PathType::CacheDir) /
+                         std::filesystem::path{cache_name}.replace_extension(".zip");
+        }
 
         if (!mz_zip_reader_init_file(&zip_ar, cache_path.string().c_str(),
                                      MZ_ZIP_FLAG_READ_ALLOW_WRITING) ||
@@ -119,11 +139,15 @@ void DataBase::Open() {
             mz_zip_writer_init_file(&zip_ar, cache_path.string().c_str(), 0);
         }
     } else {
-        cache_path = GetUserPath(PathType::CacheDir) / cache_name;
+        if (cache_path.empty()) {
+            cache_path = GetUserPath(PathType::CacheDir) / cache_name;
+        }
         if (!std::filesystem::exists(cache_path)) {
             std::filesystem::create_directories(cache_path);
         }
     }
+    std::printf("Pipeline cache: storage opened at %s%s\n", cache_path.string().c_str(),
+                use_zip_archive ? " (zip)" : "");
 
     io_worker = std::jthread{ProcessIO};
     opened = true;
@@ -137,7 +161,7 @@ void DataBase::Close() {
     io_worker.request_stop();
     io_worker.join();
 
-    if (EmulatorSettings.IsPipelineCacheArchived()) {
+    if (use_zip_archive) {
         mz_zip_writer_finalize_archive(&zip_ar);
         mz_zip_writer_end(&zip_ar);
     }
@@ -152,7 +176,7 @@ bool WriteVector(const BlobType type, std::filesystem::path&& path_, std::vector
         auto request = std::packaged_task<void()>{[=]() {
             auto path{path_};
             path.replace_extension(GetBlobFileExtension(type));
-            if (EmulatorSettings.IsPipelineCacheArchived()) {
+            if (use_zip_archive) {
                 ASSERT_MSG(!ar_is_read_only,
                            "The archive is read-only. Did you forget to call `FinishPreload`?");
                 if (!mz_zip_writer_add_mem(&zip_ar, path.string().c_str(), v.data(),
@@ -195,7 +219,7 @@ template <typename T>
 void LoadVector(BlobType type, std::filesystem::path& path, std::vector<T>& v) {
     using namespace Common::FS;
     path.replace_extension(GetBlobFileExtension(type));
-    if (EmulatorSettings.IsPipelineCacheArchived()) {
+    if (use_zip_archive) {
         int index{-1};
         index = mz_zip_reader_locate_file(&zip_ar, path.string().c_str(), nullptr, 0);
         if (index < 0) {
@@ -218,8 +242,7 @@ bool DataBase::Save(BlobType type, const std::string& name, std::vector<u8>&& da
         return false;
     }
 
-    auto path = EmulatorSettings.IsPipelineCacheArchived() ? std::filesystem::path{name}
-                                                           : cache_path / name;
+    auto path = use_zip_archive ? std::filesystem::path{name} : cache_path / name;
     return WriteVector(type, std::move(path), std::move(data));
 }
 
@@ -228,8 +251,7 @@ bool DataBase::Save(BlobType type, const std::string& name, std::vector<u32>&& d
         return false;
     }
 
-    auto path = EmulatorSettings.IsPipelineCacheArchived() ? std::filesystem::path{name}
-                                                           : cache_path / name;
+    auto path = use_zip_archive ? std::filesystem::path{name} : cache_path / name;
     return WriteVector(type, std::move(path), std::move(data));
 }
 
@@ -238,8 +260,7 @@ void DataBase::Load(BlobType type, const std::string& name, std::vector<u8>& dat
         return;
     }
 
-    auto path = EmulatorSettings.IsPipelineCacheArchived() ? std::filesystem::path{name}
-                                                           : cache_path / name;
+    auto path = use_zip_archive ? std::filesystem::path{name} : cache_path / name;
     return LoadVector(type, path, data);
 }
 
@@ -248,14 +269,13 @@ void DataBase::Load(BlobType type, const std::string& name, std::vector<u32>& da
         return;
     }
 
-    auto path = EmulatorSettings.IsPipelineCacheArchived() ? std::filesystem::path{name}
-                                                           : cache_path / name;
+    auto path = use_zip_archive ? std::filesystem::path{name} : cache_path / name;
     return LoadVector(type, path, data);
 }
 
 void DataBase::ForEachBlob(BlobType type, const std::function<void(std::vector<u8>&& data)>& func) {
     const auto& ext = GetBlobFileExtension(type);
-    if (EmulatorSettings.IsPipelineCacheArchived()) {
+    if (use_zip_archive) {
         const auto num_files = mz_zip_reader_get_num_files(&zip_ar);
         for (int index = 0; index < num_files; ++index) {
             std::array<char, MZ_ZIP_MAX_ARCHIVE_FILENAME_SIZE> file_name{};
@@ -285,7 +305,7 @@ void DataBase::ForEachBlob(BlobType type, const std::function<void(std::vector<u
 }
 
 void DataBase::Clear() {
-    if (!opened || EmulatorSettings.IsPipelineCacheArchived()) {
+    if (!opened || use_zip_archive) {
         return;
     }
     std::error_code ec;
@@ -299,7 +319,7 @@ void DataBase::Clear() {
 }
 
 void DataBase::FinishPreload() {
-    if (EmulatorSettings.IsPipelineCacheArchived()) {
+    if (use_zip_archive) {
         mz_zip_writer_init_from_reader(&zip_ar, cache_path.string().c_str());
         ar_is_read_only = false;
     }
