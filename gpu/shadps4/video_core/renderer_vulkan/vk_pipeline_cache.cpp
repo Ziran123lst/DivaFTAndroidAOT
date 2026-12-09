@@ -433,16 +433,79 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
     }
     std::printf("Shader float mode: %s (BB_FAST_MATH=0 to use strict NoContraction/Inf-NaN preserve)\n",
                 profile.fast_shader_math ? "fast" : "strict");
-    WarmUp();
 
-    auto [cache_result, cache] = instance.GetDevice().createPipelineCacheUnique({});
+    // Create the Vulkan driver VkPipelineCache BEFORE WarmUp() and seed it from disk
+    // (driver.vkcache) so Turnip reuses precompiled Adreno IR3 binaries during WarmUp()
+    // instead of recompiling every preloaded pipeline with VK_NULL_HANDLE.
+    std::vector<u8> driver_blob;
+    if (EmulatorSettings.IsPipelineCacheEnabled()) {
+        Storage::DataBase::Instance().Open();
+        Storage::DataBase::Instance().Load(Storage::BlobType::VkPipelineCache, "driver",
+                                           driver_blob);
+    }
+    vk::PipelineCacheCreateInfo cache_ci{
+        .initialDataSize = driver_blob.size(),
+        .pInitialData = driver_blob.empty() ? nullptr : driver_blob.data(),
+    };
+    auto [cache_result, cache] = instance.GetDevice().createPipelineCacheUnique(cache_ci);
+    if (cache_result != vk::Result::eSuccess && !driver_blob.empty()) {
+        driver_blob.clear();
+        auto [r2, c2] = instance.GetDevice().createPipelineCacheUnique({});
+        cache_result = r2;
+        cache = std::move(c2);
+    }
     ASSERT_MSG(cache_result == vk::Result::eSuccess, "Failed to create pipeline cache: {}",
                vk::to_string(cache_result));
     pipeline_cache = std::move(cache);
+    last_driver_cache_bytes = driver_blob.size();
+    last_driver_cache_flush_time = std::chrono::steady_clock::now();
+
+    const auto warmup_t0 = std::chrono::steady_clock::now();
+    WarmUp();
+    const auto warmup_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now() - warmup_t0)
+                               .count();
+    std::printf("Pipeline cache: loaded %.1f KiB driver cache; WarmUp preloaded %zu graphics + %zu compute pipelines in %lld ms\n",
+                double(driver_blob.size()) / 1024.0, graphics_pipelines.size(),
+                compute_pipelines.size(), static_cast<long long>(warmup_ms));
+    MaybeFlushDriverCache(true);
 }
 
 
-PipelineCache::~PipelineCache() = default;
+PipelineCache::~PipelineCache() {
+    MaybeFlushDriverCache(true);
+}
+
+void PipelineCache::MaybeFlushDriverCache(bool force) {
+    if (!pipeline_cache || !EmulatorSettings.IsPipelineCacheEnabled() ||
+        !Storage::DataBase::Instance().IsOpened()) {
+        return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (!force) {
+        const u32 delta = num_new_pipelines - last_driver_cache_flushed;
+        const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
+                                 now - last_driver_cache_flush_time)
+                                 .count();
+        if (delta < 8 || elapsed < 4) {
+            return;
+        }
+    }
+    auto [res, data] = instance.GetDevice().getPipelineCacheData(*pipeline_cache);
+    if (res != vk::Result::eSuccess || data.empty()) {
+        return;
+    }
+    // Skip redundant write when driver blob size didn't grow and no new pipelines arrived.
+    if (data.size() == last_driver_cache_bytes &&
+        num_new_pipelines == last_driver_cache_flushed) {
+        return;
+    }
+    last_driver_cache_bytes = data.size();
+    last_driver_cache_flushed = num_new_pipelines;
+    last_driver_cache_flush_time = now;
+    Storage::DataBase::Instance().Save(Storage::BlobType::VkPipelineCache, "driver",
+                                       std::move(data));
+}
 
 // bbport: shader/pipeline compile time on the GPU thread, reported by BB_FRAME_STATS.
 std::atomic<u64> g_bb_compile_ns;
@@ -661,7 +724,7 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
         if (!compiler) {
             const char* env = std::getenv("BB_ASYNC_PIPELINE_THREADS");
             const u32 threads = env && *env ? u32(std::strtoul(env, nullptr, 10))
-                                            : std::clamp(std::thread::hardware_concurrency() / 4, 1u, 4u);
+                                            : std::clamp(std::thread::hardware_concurrency() / 2, 2u, 4u);
             compiler = std::make_unique<PipelineCompiler>(std::max(threads, 1u));
             std::printf("GPU: new pipelines of passes drawn every frame compile on %u threads "
                         "(BB_ASYNC_PIPELINES=0: on the GPU thread, the game waits)\n",
@@ -701,6 +764,7 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
 
         RegisterPipelineData(sel.graphics_key, pipeline_hash, sdata);
         ++num_new_pipelines;
+        MaybeFlushDriverCache(false);
 
         if (EmulatorSettings.IsShaderCollect()) {
             for (auto stage = 0; stage < MaxShaderStages; ++stage) {
@@ -720,6 +784,7 @@ const GraphicsPipeline* PipelineCache::FinishPipeline(const GraphicsPipelineKey&
     const auto pipeline_hash = std::hash<GraphicsPipelineKey>{}(key);
     RegisterPipelineData(key, pipeline_hash, job.sdata);
     ++num_new_pipelines;
+    MaybeFlushDriverCache(false);
     if (EmulatorSettings.IsShaderCollect()) {
         for (const vk::ShaderModule module : job.modules) {
             if (module) {
@@ -764,7 +829,7 @@ bool PipelineCache::AsyncSkippable(const PipelineSelection& selection, bool indi
             async_started = async_skipped = async_waited = 0;
         }
     }
-    if (last_frame_draws < 300) {
+    if (last_frame_draws < 80) {
         return false;
     }
     // A full-screen pass (one triangle or quad: lighting, fog, post-processing) waits for its
@@ -774,11 +839,11 @@ bool PipelineCache::AsyncSkippable(const PipelineSelection& selection, bool indi
     if (indirect || selection.regs->num_indices <= FullScreenIndices) {
         return false;
     }
-    // A pass drawn every frame: its render target drawn to in each of the last 8 frames (the
+    // A pass drawn every frame: its render target drawn to in each of the last 4 frames (the
     // scene, the output, shadow maps, half-size and depth-only passes alike). A one-time render
     // (a face baked for a character, a texture made once) goes to a target new or used now and
     // then: compiled at once, as before.
-    constexpr u32 PerFrameStreak = 8;
+    constexpr u32 PerFrameStreak = 4;
     const u64 target = DrawTarget(*selection.regs);
     const auto streak = target_streaks.find(target);
     return target != 0 && streak != target_streaks.end() && streak->second.frames >= PerFrameStreak;
@@ -800,6 +865,7 @@ const ComputePipeline* PipelineCache::GetComputePipeline() {
                                                        sel.modules[0], sdata, false);
         RegisterPipelineData(compute_key, sdata);
         ++num_new_pipelines;
+        MaybeFlushDriverCache(false);
 
         if (EmulatorSettings.IsShaderCollect()) {
             auto& m = sel.modules[0];

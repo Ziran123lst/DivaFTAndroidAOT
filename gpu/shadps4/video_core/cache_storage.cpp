@@ -82,6 +82,9 @@ constexpr std::string GetBlobFileExtension(BlobType type) {
     case BlobType::ShaderProfile: {
         return "bin";
     }
+    case BlobType::VkPipelineCache: {
+        return "vkcache";
+    }
     default:
         UNREACHABLE();
     }

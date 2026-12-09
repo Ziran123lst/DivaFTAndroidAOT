@@ -73,7 +73,7 @@ bool SceneTargets::ShaderResampled(const VideoCore::Image& image) const {
 static bool IsDivaShadowTarget(const VideoCore::ImageInfo& i, SceneResolution::Size scene) {
     static const bool scale_shadows = [] {
         const char* env = std::getenv("BB_SCALE_SHADOWS");
-        return !(env && env[0] == '0');
+        return env && env[0] == '1';
     }();
     return scale_shadows && !Game::Active() && scene.width < 1920 &&
            i.size.width == 2048 && i.size.height == 2048;

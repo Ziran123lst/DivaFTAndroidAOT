@@ -1,6 +1,6 @@
 # 当前状态（Current Situation）
 
-> 更新时间：2026-12-09 · 当前最新稳定版本：**v15.0-SaveFix**（[`releases/DIVA-Launcher-v15-SaveFix.apk`](releases/DIVA-Launcher-v15-SaveFix.apk)）
+> 更新时间：2026-12-09 · 当前最新稳定版本：**v16.0-PerfCache**（[`releases/DIVA-Launcher-v16-PerfCache.apk`](releases/DIVA-Launcher-v16-PerfCache.apk)）
 
 ---
 

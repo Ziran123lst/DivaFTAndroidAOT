@@ -6,18 +6,18 @@
 
 [![Android](https://img.shields.io/badge/Android-9%2B-3ddc84?logo=android&logoColor=white)](https://www.android.com/)
 [![Arch](https://img.shields.io/badge/Arch-ARM64-8b1e1e)](https://en.wikipedia.org/wiki/AArch64)
-[![Release](https://img.shields.io/badge/Release-v15.0--SaveFix-0969da)](https://github.com/Ziran123lst/divaft-aot/releases)
+[![Release](https://img.shields.io/badge/Release-v16.0--PerfCache-0969da)](https://github.com/Ziran123lst/DivaFTAndroidAOT/releases)
 [![License](https://img.shields.io/badge/license-GPL--2.0--or--later-blue)](LICENSE)
 
 </div>
 
 > **这是什么**：本项目是**原生 AOT 移植，而非传统模拟器**。游戏主体 x86-64 代码经静态重编译为 ARM64 原生指令（`libbbaot.so`），GPU 命令与 GCN 着色器由 shadPS4 Vulkan 后端直接翻译执行，音频由原生移植的 `libSceNgs2` DSP + 128-filter HE-VAG 解码器输出。**需要用户自备正版游戏文件**。
 >
-> **当前实测状态（v15.0，骁龙 / Adreno Turnip）**：
-> - **3D 性能**：720p *Weekender Girl* 3D PV **满帧 60.0 FPS**（`median 16.66 ms`，`stddev 0.72 ms`），1080p GSR2 约 59.8 FPS。
-> - **画面质量**：3D 渲染正常，无黑块 / 花屏（已修复 `fast_clear_cs` 元数据覆盖与 1088 对齐渲染目标）。
+> **当前实测状态（v16.0，骁龙 / Adreno Turnip）**：
+> - **3D 性能与画质**：100% 原生 2048×2048 阴影分辨率下，720p *Weekender Girl* 3D PV **满帧 60.0 FPS**（`median 16.66 ms`，`stddev 1.07 ms`），画面干净无黑块。
+> - **编译与卡顿优化**：持久化 Turnip `VkPipelineCache`（`driver.vkcache`）并修复预热顺序，146 条管线预热耗时从 **`2536 ms` 降至 `86 ms`（29.5× 提速）**；解锁 4 线程后台异步管线编译，消除切歌/新场景同步编译卡顿。
 > - **音频与延迟**：完整 BGM + `.farc` 音效无爆音（128 组 4-tap 浮点 HE-VAG 滤波器 + VAG 硬件终止符处理），端到端音频延迟约 **21–32 ms**。
-> - **存档系统**：支持新建存档、重启读档、曲终自动存档与持久化写入，已修复读档为空、新建存档失败、曲后自动存档 AOT 缺失闪退（`+0x118465`）及存档弹窗崩溃。
+> - **存档系统**：支持新建存档、重启读档、曲终自动存档与持久化写入，配套初音青色沉浸式悬浮存档 UI，彻底解决曲后存档 `+0x118465` 闪退。
 
 ---
 
@@ -66,7 +66,8 @@
 
 | 版本 | 核心里程碑 |
 |---|---|
-| **v15.0-SaveFix** | 修复读档永远为空、新建存档 `ERR_NOT_FOUND`、曲终自动存档 `+0x118465` AOT 缺失闪退、以及 `SaveDialogBridge` 弹窗崩溃；真机验证新建/读档/曲后自动存档全链路持久化。 |
+| **v16.0-PerfCache** | 还原 100% 原生 2048×2048 阴影分辨率；持久化 Turnip `VkPipelineCache`（`driver.vkcache`）并将创建提前至 `WarmUp()` 前，管线预热从 `2536 ms` 降至 `86 ms`（29.5× 提速）；解锁 4 线程后台异步管线编译。 |
+| **v15.0-SaveFix** | 修复读档永远为空、新建存档 `ERR_NOT_FOUND`、曲终自动存档 `+0x118465` AOT 缺失闪退，并重写沉浸式悬浮存档管理 UI；真机验证新建/读档/曲后自动存档全链路持久化。 |
 | **v14.0-AudioFix** | 实现完整 128 组 4-tap 浮点 HE-VAG 解码器与 VAG 终止符处理，彻底消除 `.farc` 爆音；重构音频 FIFO 与 `AudioTrack` 低延迟路径，延迟从 ~500 ms 降至 ~21–32 ms。 |
 | **v13.0-60FPS** | 修复 `flips_in_flight` 死锁与 `WaitDeferredSignals` 40.4% 停顿，启用 240 Hz 内部 vblank + 60 FPS 追帧，720p *Weekender Girl* 3D PV 达到 **60.0 FPS**。 |
 | **v12.0-3DFix** | 修复 `fast_clear_cs` 误清元数据导致的 3D 黑块与花屏，修正 1088 对齐渲染目标与 2048→1024 阴影缩放。 |

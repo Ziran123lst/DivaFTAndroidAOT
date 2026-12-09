@@ -466,6 +466,7 @@ void PipelineCache::WarmUp() {
 }
 
 void PipelineCache::Sync() {
+    MaybeFlushDriverCache(true);
     Storage::DataBase::Instance().Close();
 }
 

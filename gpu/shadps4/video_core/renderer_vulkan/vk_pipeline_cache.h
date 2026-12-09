@@ -127,6 +127,7 @@ public:
 
     void WarmUp();
     void Sync();
+    void MaybeFlushDriverCache(bool force = false);
 
     bool LoadComputePipeline(Serialization::Archive& ar);
     bool LoadGraphicsPipeline(Serialization::Archive& ar);
@@ -219,6 +220,9 @@ private:
     PipelineSelection sel{}; ///< GPU thread selection state
     ComputePipelineKey compute_key{};
     u32 num_new_pipelines{}; // new pipelines added to the cache since the game start
+    u32 last_driver_cache_flushed{};
+    size_t last_driver_cache_bytes{};
+    std::chrono::steady_clock::time_point last_driver_cache_flush_time{};
 
     // Only if Config::collectShadersForDebug()
     tsl::robin_map<vk::ShaderModule,
