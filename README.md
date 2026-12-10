@@ -92,13 +92,30 @@
 ```text
 divaft-aot/
 ├── src/                  # HLE 运行时（probe.c、runtime_savedata.c、runtime_services.c、runtime_audio.c、ngs2/）
-├── cpu/                  # libbbcpu.so：ARM64 AOT 调度器与缺失分支回退（guest_cpu_aot.cpp）
-├── gpu/                  # libbbgpu.so：shadPS4 Vulkan 渲染后端与 Adreno 优化
-├── divaft-port/          # DIVA 专属移植层（Android Launcher Java、构建脚本、补丁、文档）
+├── cpu/                  # libbbcpu.so：ARM64 AOT 调度器、host_call_arm64.S 与缺失分支回退（guest_cpu_aot.cpp）
+├── gpu/                  # libbbgpu.so：shadPS4 Vulkan 渲染后端与 Adreno/Turnip 优化
+├── divaft-port/          # DIVA 专属移植层（Android Launcher Java、无 SDK 编译桩 stubs/、补丁、文档）
+├── scripts/android/      # Android ARM64 原生一键构建、DEX 打包、APK 签名与 1080p PV 基准脚本
 ├── docs/                 # 技术专题文档（存档修复、架构设计、历史记录）
 ├── releases/             # 各版本 APK、SHA-256 校验与发布说明
-└── build.sh              # 构建脚本
+└── build.sh              # 桌面端 Linux 构建脚本
 ```
+
+### Android ARM64 原生构建
+
+```bash
+# 一键编译引擎 (libbbgpu.so + libbbcpu.so + libbbprobe.so) + Launcher DEX + 签名 APK
+BASE_APK=releases/DIVA-Launcher-v19-CustomLoadScreen-FullO3.apk \
+DEPS_PREFIX=/path/to/bionic_deps/prefix \
+OUT_APK=releases/DIVA-Launcher-custom.apk \
+bash scripts/android/build_all.sh
+```
+
+分步脚本位于 [`scripts/android/`](scripts/android/)：
+- `build_native_arm64.sh` — 编译 `-O3 -march=armv8.1-a` 原生引擎 (`libbbgpu.so`, `libbbcpu.so`, `libbbprobe.so`)
+- `build_launcher_dex.sh` — 使用 [`divaft-port/aot/launcher/stubs/`](divaft-port/aot/launcher/stubs/) 离线编译 `MainActivit2.java` 并合并 `classes.dex` + 修补 `AndroidManifest.xml`
+- `package_apk.sh` — 打包、4 字节 `zipalign`、v2/v3 `apksigner` 签名与 SHA-256 校验
+- `bench_pv_1080p.sh` — 确定性 1080p 原生 3D PV 性能基准与诊断脚本
 
 ---
 
